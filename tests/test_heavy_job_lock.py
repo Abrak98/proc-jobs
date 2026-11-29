@@ -6,10 +6,11 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
-from proc_lib import core
+from proc_lib import commands, core, registry
 from proc_lib import heavy_job_lock as hjl
 
 from .conftest import ns
@@ -84,9 +85,10 @@ def test_claim_refuses_live_same_name(live_child):
         hjl.claim("a", os.getpid(), "y")
 
 
-def test_old_lock_is_stale_even_with_live_pid(live_child, monkeypatch):
+def test_old_lock_is_stale_even_with_live_pid(live_child):
     hjl.claim("a", live_child.pid, "x")
-    monkeypatch.setattr(hjl, "STALE_AFTER_SEC", -1)
+    long_ago = time.time() - 30 * 86400
+    os.utime(_lock("a"), (long_ago, long_ago))
     hjl.check_free("b")
     assert not _lock("a").exists()
 
@@ -135,7 +137,7 @@ def test_current_holders_lists_live_only(live_child, dead_pid):
 
 def test_start_heavy_refuses_when_busy(live_child, capsys):
     hjl.claim("a", live_child.pid, "x")
-    rc = core.cmd_start(
+    rc = commands.cmd_start(
         ns(
             name="b",
             timeout=None,
@@ -147,4 +149,4 @@ def test_start_heavy_refuses_when_busy(live_child, capsys):
             cmd=["--", "true"],
         )
     )
-    assert rc == core.EXIT_USAGE
+    assert rc == registry.EXIT_USAGE

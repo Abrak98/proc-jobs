@@ -18,8 +18,7 @@ stdlib-only and light to import: it runs before every Bash call, so a command th
 start a job costs one interpreter start, the read of stdin and one test of the command. This
 module therefore holds only the shell scanner behind that test (`unwrap_command`) and `main`,
 and imports nothing but `os` and `sys`; everything that judges a call (project hooks, verdicts,
-settings editing) lives in `proc_lib.hook_judge`, imported only when the test matches, and is
-reachable as an attribute of this module (`claude_hook.install`, `claude_hook.judge`, ...).
+settings editing) lives in `proc_lib.hook_judge`, imported only when the test matches.
 """
 
 from __future__ import annotations
@@ -27,15 +26,20 @@ from __future__ import annotations
 import os
 import sys
 
-__all__ = ["START_FLAG_OPTIONS", "START_VALUE_OPTIONS", "main", "unwrap_command"]
+__all__ = [
+    "START_FLAG_OPTIONS",
+    "START_VALUE_OPTIONS",
+    "is_assignment",
+    "main",
+    "shell_words",
+    "skip_substitution",
+    "unwrap_command",
+]
 
-# Every option of `proc start`; tests/test_claude_hook.py compares these two sets with the
-# real parser, so a new option fails a test instead of mis-reading a call.
 START_VALUE_OPTIONS = frozenset({"--name", "--timeout", "--cwd", "--env", "--at"})
 START_FLAG_OPTIONS = frozenset({"--heavy", "--force-concurrent", "-h", "--help"})
 
 
-# Words that leave the next word in command position.
 _TRANSPARENT = frozenset(
     {
         "exec",
@@ -59,10 +63,7 @@ _OPERATOR_CHARS = ";&|()\n"
 _REDIRECT_CHARS = "<>"
 
 
-# --------------------------------------------------------------------------- unwrapping
-
-
-def _is_assignment(value: str) -> bool:
+def is_assignment(value: str) -> bool:
     """`NAME=...` with NAME a shell identifier (what a regex `[A-Za-z_][A-Za-z0-9_]*=` matches
     at the start; written by hand because this module must not import `re`)."""
     name, equals, _ = value.partition("=")
@@ -75,18 +76,16 @@ def _is_assignment(value: str) -> bool:
 
 
 class _Word:
-    """One shell word of a command (a plain class: `dataclasses` is not imported here)."""
-
     __slots__ = ("command", "end", "literal", "redirect_target", "segment", "start", "value")
 
     def __init__(
         self,
         start: int,
         end: int,
-        value: str,  # quotes and backslashes removed
-        literal: bool,  # no expansion inside
-        command: bool,  # in command position
-        segment: int,  # index of the simple command it belongs to
+        value: str,
+        literal: bool,
+        command: bool,
+        segment: int,
         redirect_target: bool = False,
     ) -> None:
         self.start = start
@@ -99,7 +98,6 @@ class _Word:
 
 
 def _scan_word(text: str, i: int) -> tuple[int, str, bool]:
-    """(end, value, literal) of the shell word starting at text[i]."""
     n = len(text)
     out: list[str] = []
     literal = True
@@ -130,7 +128,7 @@ def _scan_word(text: str, i: int) -> tuple[int, str, bool]:
             i += 1
         elif c == "$" or c == "`":
             literal = False
-            end = _skip_substitution(text, i)
+            end = skip_substitution(text, i)
             out.append(text[i:end])
             i = end
         else:
@@ -141,7 +139,7 @@ def _scan_word(text: str, i: int) -> tuple[int, str, bool]:
     return min(i, n), "".join(out), literal
 
 
-def _skip_substitution(text: str, i: int) -> int:
+def skip_substitution(text: str, i: int) -> int:
     """End of the `$(...)`, `${...}`, `$name` or backtick span at text[i]."""
     n = len(text)
     if text[i] == "`":
@@ -167,7 +165,6 @@ def _skip_substitution(text: str, i: int) -> int:
 
 
 def _skip_heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool]]) -> int:
-    """i is just after a newline: skip one body per pending heredoc delimiter."""
     n = len(text)
     for delimiter, strip_tabs in pending:
         while i < n:
@@ -179,7 +176,7 @@ def _skip_heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool]]) -> 
     return i
 
 
-def _words(text: str) -> list[_Word]:
+def shell_words(text: str) -> list[_Word]:
     words: list[_Word] = []
     n = len(text)
     i = 0
@@ -226,7 +223,7 @@ def _words(text: str) -> list[_Word]:
                 redirect_next = True
         else:
             end, value, literal = _scan_word(text, i)
-            if end == i:  # a lone quote or similar: never loop
+            if end == i:
                 end = i + 1
             is_command = command_position and not redirect_next
             words.append(
@@ -234,7 +231,7 @@ def _words(text: str) -> list[_Word]:
             )
             if redirect_next:
                 redirect_next = False
-            elif command_position and (_is_assignment(value) or value in _TRANSPARENT):
+            elif command_position and (is_assignment(value) or value in _TRANSPARENT):
                 pass
             else:
                 command_position = False
@@ -247,8 +244,6 @@ def _is_proc(word: _Word) -> bool:
 
 
 def _prefix_span(words: list[_Word], k: int) -> tuple[int, int] | None:
-    """(start, end) in the text of the `proc start [options] --` prefix whose `proc` word is
-    words[k], or None when words[k] is not `proc start`."""
     if k + 1 >= len(words):
         return None
     start_word = words[k + 1]
@@ -283,8 +278,8 @@ def unwrap_command(command: str) -> str | None:
     if "proc" not in command or "start" not in command:
         return None
     changed = False
-    for _ in range(8):  # `proc start -- proc start -- cmd` nests
-        words = _words(command)
+    for _ in range(8):
+        words = shell_words(command)
         spans = [
             span
             for k, w in enumerate(words)
@@ -298,15 +293,10 @@ def unwrap_command(command: str) -> str | None:
     return command if changed else None
 
 
-# --------------------------------------------------------------------------- the hook
-
-
 def _parse_json(raw: str) -> object:
-    """`json.loads(raw)` without importing `json` (which imports `re`): the C scanner of the
-    standard library, with the same strictness. Falls back to `json` where it is absent."""
     try:
         import _json
-    except ImportError:  # pragma: no cover - a Python without the C accelerator
+    except ImportError:  # pragma: no cover
         import json
 
         return json.loads(raw)
@@ -321,11 +311,11 @@ def _parse_json(raw: str) -> object:
 
         @staticmethod
         def parse_constant(name: str) -> float:
-            return float(name.replace("Infinity", "inf"))  # NaN, Infinity, -Infinity
+            return float(name.replace("Infinity", "inf"))
 
     text = raw.lstrip(" \t\n\r")
     try:
-        scan_once = _json.make_scanner(_Context())  # type: ignore[arg-type]  # typeshed wants the class
+        scan_once = _json.make_scanner(_Context())  # type: ignore[arg-type]
         value, end = scan_once(text, 0)
     except StopIteration as e:
         raise ValueError("payload is not JSON") from e
@@ -335,10 +325,6 @@ def _parse_json(raw: str) -> object:
 
 
 def _command_to_judge(raw: str) -> tuple[dict, str] | None:
-    """(payload, inner command) when `raw` is a Bash call whose command has a `proc start`
-    prefix, else None. Raises on a payload that cannot be read, so `main` refuses it."""
-    # A cheap pre-filter, never the decision: the words can only be written differently in
-    # JSON through an escape.
     if ("proc" not in raw or "start" not in raw) and "\\u" not in raw:
         return None
     payload = _parse_json(raw)
@@ -374,7 +360,7 @@ def main(stdin=None, stdout=None, stderr=None, env=None) -> int:
         if verdict is None:
             return 0
         code, out, err = hook_judge.render(verdict)
-    except Exception as e:  # noqa: BLE001 - fail closed on any internal error
+    except Exception as e:  # noqa: BLE001
         stderr.write(f"proc hook unwrap failed ({type(e).__name__}: {e}) - refused\n")
         return 2
     if out:
@@ -382,19 +368,6 @@ def main(stdin=None, stdout=None, stderr=None, env=None) -> int:
     if err:
         stderr.write(err)
     return code
-
-
-def __getattr__(name: str):
-    """Everything that judges a call or edits settings lives in `proc_lib.hook_judge`; it is
-    imported on first use, never on the hook's common path."""
-    if name.startswith("__"):
-        raise AttributeError(name)
-    from proc_lib import hook_judge
-
-    try:
-        return getattr(hook_judge, name)
-    except AttributeError:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
 
 
 if __name__ == "__main__":

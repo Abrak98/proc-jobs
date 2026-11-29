@@ -7,12 +7,12 @@
 The `proc` command-line front end. Defines the subcommand grammar (`start`, `list`/`ls`,
 `status`, `logs`, `wait`, `kill`, `rm`, `clean`, `reschedule`, `launch-due`, `launcher`, `hook`,
 `reindex`, `archive`) and dispatches each straight to its
-`core.cmd_*` implementation. Exists as the single entry point (`proc = proc_lib.cli:main`)
-so `core.py`'s functions stay callable in-process without dragging argparse along.
+`commands.cmd_*` implementation. Exists as the single entry point (`proc = proc_lib.cli:main`)
+so the engine's functions stay callable in-process without dragging argparse along.
 
 ## Rationale / Key decisions
 - **Thin dispatch, no logic duplication.** Every subparser's `set_defaults(func=...)` points
-  directly at a `core.cmd_*` function; `cli.py` never re-implements a decision `core.py`
+  directly at a `commands.cmd_*` function; `cli.py` never re-implements a decision the engine
   already makes. Keeps the engine testable without spawning a subprocess and keeps the CLI
   grammar reviewable in one place.
 - **`argparse.REMAINDER` for the launched command.** `start`'s positional `cmd` captures
@@ -26,6 +26,7 @@ so `core.py`'s functions stay callable in-process without dragging argparse alon
   130) and `BrokenPipeError` (silent, e.g. `proc logs x | head`) are caught once around
   `args.func(args)` rather than in every `cmd_*`, since both are properties of *running the
   CLI*, not of any one subcommand's logic.
+- **The per-minute `launch-due` and the plain `list` skip `argparse`.** Building the parser reads about 130 KB of bytecode on every pass; the full parser still accepts and documents both commands, and anything unusual in a `list` call is left to it.
 
 ## Rejected alternatives
 - **A single flat argument list with a `--action` flag** instead of subparsers. Rejected:
@@ -45,7 +46,7 @@ so `core.py`'s functions stay callable in-process without dragging argparse alon
 - GIVEN Ctrl-C during any subcommand WHEN `main()` is running THEN it exits 130, not a raw
   traceback.
 - GIVEN `proc start --env A=1 --env B=2 --name x -- cmd` WHEN parsed THEN `env == ["A=1",
-  "B=2"]` (`action="append"`, validated in `core.cmd_start`, not here).
+  "B=2"]` (`action="append"`, validated in `commands.cmd_start`, not here).
 - GIVEN `proc status x --json` / `proc list --json` WHEN parsed THEN `json` is `True` and
   the engine switches to its machine view; without the flag the human view is the default.
 - GIVEN `proc list --running --scheduled --session ID --all` WHEN parsed THEN `running`,
@@ -61,23 +62,23 @@ so `core.py`'s functions stay callable in-process without dragging argparse alon
   and 0.05 CPU s at 12 MB peak RSS, inside the 1 MB bound of `cost.spec.md`.
 
 - GIVEN `proc start --at <ISO time> ...` WHEN parsed THEN `at` holds the string; validation
-  (zone required) is in `core.cmd_start`. `reschedule NAME --at T`, `launch-due` and
-  `launcher {status,install,uninstall}` dispatch to `core.cmd_reschedule`,
-  `core.cmd_launch_due`, `core.cmd_launcher`; `hook {status,install,uninstall,unwrap}
-  [--config-dir DIR]...` dispatches to `core.cmd_hook`.
+  (zone required) is in `commands.cmd_start`. `reschedule NAME --at T`, `launch-due` and
+  `launcher {status,install,uninstall}` dispatch to `commands.cmd_reschedule`,
+  `commands.cmd_launch_due`, `commands.cmd_launcher`; `hook {status,install,uninstall,unwrap}
+  [--config-dir DIR]...` dispatches to `commands.cmd_hook`.
 
 ## State
-n/a — `cli.py` holds no state of its own; all state lives in `core.py`'s registry (see
+n/a — `cli.py` holds no state of its own; all state lives in the engine's registry (see
 `core.spec.md` State).
 
 ## Methods
 - `build_parser() -> argparse.ArgumentParser` — (imports argparse on call) construct the full subcommand grammar; pure,
   no side effects, safe to call repeatedly (used by tests to introspect help text).
 - `main(argv=None) -> int` — parse `argv` (or `sys.argv` if `None`), dispatch to the matched
-  `core.cmd_*`, translate `KeyboardInterrupt`/`BrokenPipeError` to clean exit codes.
+  `commands.cmd_*`, translate `KeyboardInterrupt`/`BrokenPipeError` to clean exit codes.
 
 ## Invariants
-- Every subcommand's `func` default is a `core.cmd_*` function — `cli.py` never inlines
+- Every subcommand's `func` default is a `commands.cmd_*` function — `cli.py` never inlines
   subcommand behaviour in a `set_defaults` lambda or elsewhere.
 - `main()` never lets `BrokenPipeError` or `KeyboardInterrupt` propagate as an unhandled
   traceback to the caller.
@@ -87,7 +88,7 @@ n/a
 
 ## I/O contracts
 - Input: `argv: list[str] | None` (defaults to `sys.argv[1:]` via argparse).
-- Output: process exit code (`int`), plus whatever the dispatched `core.cmd_*` writes to
+- Output: process exit code (`int`), plus whatever the dispatched `commands.cmd_*` writes to
   stdout/stderr (see `core.spec.md` I/O contracts for the per-subcommand payloads).
 
 ## Names
@@ -97,14 +98,18 @@ n/a
 | main | function | |
 
 ## Dependencies
-- `proc_lib.core` (`specs/proc_lib/core.spec.md`) — every subcommand's actual implementation.
+- `proc_lib.commands` (`specs/proc_lib/commands.spec.md`) — every subcommand's actual implementation.
 
 ## Test cases
+- GIVEN any subcommand, option or exit code the code defines WHEN `CLI_REFERENCE.md` and
+  `README.md` are read THEN each is written down: a section per subcommand naming all its
+  options, every exit code in the table, the README listing every command and the registry's
+  files (`test_docs.py`).
 - GIVEN `proc list --exited --since 12 --json` WHEN parsed (by the fast parser or argparse)
   THEN `exited` is `True` and `since` is `12.0`; `--since` with a non-number goes to argparse
   (`test_history.py`).
 - GIVEN any command but `hook` WHEN `main` runs THEN the day's sweep (move of finished jobs older than a day, retention) runs first
-  (`core.housekeeping`; `test_history.py`).
+  (`registry.housekeeping`; `test_history.py`).
 - GIVEN `proc --help` WHEN run THEN it lists all twelve subcommands (`test_cli.py`).
 - GIVEN `proc wait --help` WHEN run THEN the text documents exit code 5 (job ended unsuccessfully).
 - GIVEN `proc start --name x -- echo hi --loud` WHEN parsed THEN the remainder after `--` is

@@ -25,7 +25,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 __all__ = [
-    "STALE_AFTER_SEC",
     "HeavyJobBusy",
     "LockHolder",
     "acquire",
@@ -45,7 +44,7 @@ class LockHolder:
     argv: str
 
 
-class HeavyJobBusy(RuntimeError):  # noqa: N818 - the name is the spec's public contract
+class HeavyJobBusy(RuntimeError):  # noqa: N818
     """A live, non-stale heavy job already holds the lock."""
 
     def __init__(self, holder: LockHolder, attempted_job: str):
@@ -60,7 +59,7 @@ class HeavyJobBusy(RuntimeError):  # noqa: N818 - the name is the spec's public 
 
 
 def _lock_dir() -> Path:
-    from proc_lib import core  # late: core imports this module at load time
+    from proc_lib import core
 
     return Path(core.BASE) / "heavy_job"
 
@@ -82,7 +81,6 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _read(path: Path) -> LockHolder | None:
-    """Parse a lockfile; None when missing or not (yet) well-formed."""
     try:
         lines = path.read_text().split("\n")
         return LockHolder(
@@ -114,7 +112,6 @@ def _unlink(path: Path) -> None:
 
 
 def _scan() -> list[tuple[Path, LockHolder]]:
-    """Live holders with their files; stale locks found on the way are removed."""
     found: list[tuple[Path, LockHolder]] = []
     d = _lock_dir()
     if not d.is_dir():
@@ -143,7 +140,6 @@ def check_free(job_name: str, allow_concurrent: bool = False) -> None:
 
 
 def _write_lock_atomic(path: Path, payload: str) -> bool:
-    """Exclusive create; False if the file already exists."""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -180,7 +176,7 @@ def acquire(job_name: str, *, allow_concurrent: bool = False) -> Iterator[Path]:
     me = os.getpid()
     own = _read(path)
     if own is not None and own.pid == me and not _is_stale(path, own):
-        yield path  # re-entry: already ours
+        yield path
         return
     check_free(job_name, allow_concurrent)
     try:
@@ -188,7 +184,7 @@ def acquire(job_name: str, *, allow_concurrent: bool = False) -> Iterator[Path]:
     except HeavyJobBusy:
         if not allow_concurrent:
             raise
-        yield path  # overridden: the name is taken by another holder, run unlocked
+        yield path
         return
     try:
         yield path

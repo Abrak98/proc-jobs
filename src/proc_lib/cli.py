@@ -1,7 +1,7 @@
 # spec: specs/proc_lib/cli.spec.md
 """proc — argparse front end. Entry point: ``proc = proc_lib.cli:main``.
 
-Thin layer over :mod:`proc_lib.core`; all behaviour lives in the engine.
+Thin layer over :mod:`proc_lib.commands`; all behaviour lives in the engine.
 """
 
 from __future__ import annotations
@@ -9,13 +9,13 @@ from __future__ import annotations
 import contextlib
 import sys
 
-from proc_lib import core
+from proc_lib import commands, registry
 
 __all__ = ["build_parser", "main"]
 
 
 def build_parser():
-    import argparse  # imported here: the launch-due fast path in main() never builds a parser
+    import argparse
 
     p = argparse.ArgumentParser(
         prog="proc",
@@ -71,7 +71,7 @@ def build_parser():
         nargs=argparse.REMAINDER,
         help="-- CMD [ARGS...] (the command to run)",
     )
-    sp.set_defaults(func=core.cmd_start)
+    sp.set_defaults(func=commands.cmd_start)
 
     rsp = sub.add_parser(
         "reschedule",
@@ -81,7 +81,7 @@ def build_parser():
     )
     rsp.add_argument("name")
     rsp.add_argument("--at", required=True, metavar="ISO_TIME", help="ISO 8601 time with a zone")
-    rsp.set_defaults(func=core.cmd_reschedule)
+    rsp.set_defaults(func=commands.cmd_reschedule)
 
     ldp = sub.add_parser(
         "launch-due",
@@ -89,7 +89,7 @@ def build_parser():
         description="Run once a minute by the launcher backend; starts each due entry "
         "exactly once. Safe to run by hand.",
     )
-    ldp.set_defaults(func=core.cmd_launch_due)
+    ldp.set_defaults(func=commands.cmd_launch_due)
 
     lcp = sub.add_parser(
         "launcher",
@@ -99,7 +99,7 @@ def build_parser():
         "it when missing; `status` exits 6 when it cannot fire jobs.",
     )
     lcp.add_argument("action", choices=["status", "install", "uninstall"])
-    lcp.set_defaults(func=core.cmd_launcher)
+    lcp.set_defaults(func=commands.cmd_launcher)
 
     lp = sub.add_parser(
         "list",
@@ -148,7 +148,7 @@ def build_parser():
         help="with --json: the whole record of each job (command, cwd, env, log path; "
         "same shape as `status --json`); reads each listed job's record",
     )
-    lp.set_defaults(func=core.cmd_list)
+    lp.set_defaults(func=commands.cmd_list)
 
     rip = sub.add_parser(
         "reindex",
@@ -156,7 +156,7 @@ def build_parser():
         description="The index is kept by every state change and rebuilt automatically "
         "when missing; run this after records were edited or deleted by hand.",
     )
-    rip.set_defaults(func=core.cmd_reindex)
+    rip.set_defaults(func=commands.cmd_reindex)
 
     stp = sub.add_parser(
         "status",
@@ -171,7 +171,7 @@ def build_parser():
         action="store_true",
         help="print metadata JSON with status/alive/exit_code first",
     )
-    stp.set_defaults(func=core.cmd_status)
+    stp.set_defaults(func=commands.cmd_status)
 
     lgp = sub.add_parser("logs", help="print or follow a job's combined log")
     lgp.add_argument("name")
@@ -188,7 +188,7 @@ def build_parser():
         action="store_true",
         help="tail -f with auto-stop on terminal status or 600s cap",
     )
-    lgp.set_defaults(func=core.cmd_logs)
+    lgp.set_defaults(func=commands.cmd_logs)
 
     wp = sub.add_parser(
         "wait",
@@ -204,7 +204,7 @@ def build_parser():
         default=None,
         help="max seconds to wait (default 3600); exit 3 if still running",
     )
-    wp.set_defaults(func=core.cmd_wait)
+    wp.set_defaults(func=commands.cmd_wait)
 
     kp = sub.add_parser("kill", help="terminate a job (registry-only, PID-guarded)")
     kp.add_argument("name")
@@ -213,7 +213,7 @@ def build_parser():
         action="store_true",
         help="send SIGKILL immediately instead of SIGTERM-then-KILL",
     )
-    kp.set_defaults(func=core.cmd_kill)
+    kp.set_defaults(func=commands.cmd_kill)
 
     rp = sub.add_parser("rm", help="delete metadata + log for terminal jobs")
     rp.add_argument("name", nargs="+", help="one or more job names")
@@ -222,7 +222,7 @@ def build_parser():
         action="store_true",
         help="also remove (after killing) a running job",
     )
-    rp.set_defaults(func=core.cmd_rm)
+    rp.set_defaults(func=commands.cmd_rm)
 
     arp = sub.add_parser(
         "archive",
@@ -232,7 +232,7 @@ def build_parser():
         "folder at once, whatever its age (the one-time move of an old registry). Records "
         "past the retention bound are deleted. Safe to rerun.",
     )
-    arp.set_defaults(func=core.cmd_archive)
+    arp.set_defaults(func=commands.cmd_archive)
 
     cp = sub.add_parser("clean", help="remove terminal jobs (optionally by age)")
     cp.add_argument(
@@ -242,7 +242,7 @@ def build_parser():
         metavar="HOURS",
         help="only remove jobs whose end_ts is older than HOURS (default 24)",
     )
-    cp.set_defaults(func=core.cmd_clean)
+    cp.set_defaults(func=commands.cmd_clean)
 
     hkp = sub.add_parser(
         "hook",
@@ -261,15 +261,12 @@ def build_parser():
         metavar="DIR",
         help="Claude config dir to edit (repeatable; default $CLAUDE_CONFIG_DIR or ~/.claude)",
     )
-    hkp.set_defaults(func=core.cmd_hook)
+    hkp.set_defaults(func=commands.cmd_hook)
 
     return p
 
 
 def _list_args(rest):
-    """The `list` arguments as a namespace, or None when anything is not a plain flag
-    (`--help`, an abbreviation, an unknown or malformed one): the full parser then
-    handles the call and gives its usual message."""
     flags = {"--running", "--scheduled", "--all", "--json", "--full", "--exited"}
     out = {f[2:]: False for f in flags} | {"session": None, "since": None}
     it = iter(rest)
@@ -299,21 +296,18 @@ def main(argv=None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     try:
-        if not argv or argv[0] != "hook":  # the hook's own path stays free of any registry read
-            core.housekeeping()
+        if not argv or argv[0] != "hook":
+            registry.housekeeping()
         if list(argv) == ["launch-due"]:
-            # the per-minute timer's call: skip argparse (about 130 KB of bytecode read
-            # on every pass); the full parser still accepts and documents the command
-            return core.cmd_launch_due(None)
+            return commands.cmd_launch_due(None)
         if argv and argv[0] in ("list", "ls") and (fast := _list_args(argv[1:])) is not None:
-            return core.cmd_list(fast)  # no argparse (about 0.3 MB of bytecode) for a plain list
+            return commands.cmd_list(fast)
         args = build_parser().parse_args(argv)
         return args.func(args)
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130
     except BrokenPipeError:
-        # downstream pipe (e.g. `| head`) closed; exit quietly
         with contextlib.suppress(OSError):
             sys.stdout.close()
         return 0

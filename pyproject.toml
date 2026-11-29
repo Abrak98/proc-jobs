@@ -48,6 +48,10 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM"]
 
+[tool.ruff.lint.per-file-ignores]
+# The copy headspec carries stays byte-identical to its template, so lines longer than 100 stay.
+"src/proc_lib/project_log.py" = ["E501"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"

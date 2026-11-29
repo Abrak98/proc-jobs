@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from proc_lib import cli, core
+from proc_lib import cli, registry
 
 from .conftest import wait_terminal
 
 
 def test_main_notfound_exit_code():
-    assert cli.main(["status", "ghost"]) == core.EXIT_NOTFOUND
+    assert cli.main(["status", "ghost"]) == registry.EXIT_NOTFOUND
 
 
 def test_main_start_and_ls_alias(capsys):
@@ -39,5 +39,5 @@ def test_main_requires_subcommand():
 def test_main_wait_timeout_exit_three():
     cli.main(["start", "--name", "cliw", "--cwd", "/tmp", "--", "bash", "-c", "sleep 5"])
     rc = cli.main(["wait", "cliw", "--timeout", "0"])
-    assert rc == core.EXIT_WAIT_TIMEOUT
+    assert rc == registry.EXIT_WAIT_TIMEOUT
     cli.main(["kill", "cliw", "--force"])
