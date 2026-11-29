@@ -43,8 +43,8 @@ is nothing to unwrap.
   `unwrap_command` and `main`, and imports nothing but `os` and `sys` (no `dataclasses`,
   `concurrent.futures`, `logging`, `subprocess`, `re`, `json`, `shlex`, `datetime`, `signal`,
   `pathlib`; a test fails if one comes back); `proc_lib.hook_judge` holds everything that judges
-  a call and edits settings, and is imported only once the test matches (or when a caller asks
-  `claude_hook` for one of its names, which `claude_hook.__getattr__` resolves there).
+  a call and edits settings, and is imported only once the test matches. `claude_hook` forwards
+  no name to it: a caller imports `hook_judge` for what it needs.
 - **The judge-or-return test is the unwrap scan, on the command.** `main` pre-filters the raw
   stdin text with a substring test that can only skip (it never decides: a JSON `\u` escape
   sends the payload on), parses it with the C scanner of the standard library (no `json`, which
@@ -82,6 +82,7 @@ is nothing to unwrap.
   command-name patterns may still exclude a hook. Undetermined shell syntax runs the hook.
   A rule for another tool skips it; absent or empty `if` runs it. These rules reproduce the
   reference's Bash matching examples and the installed 2.1.319 permission matcher.
+- **The registered hook entry gets a longer timeout than Claude Code's own default for a command hook (600 s)**, so this process always answers before the harness would cut it.
 
 ## Rejected alternatives
 - **Each project strips `proc` itself.** The state before this module: the word `proc` in
@@ -143,11 +144,13 @@ is nothing to unwrap.
 ## Methods
 - `unwrap_command(command) -> str | None` — the command without its `proc start ... --`
   prefixes, None when there is none.
+- `shell_words(text)`, `skip_substitution(text, i) -> int`, `is_assignment(value) -> bool` — the
+  scanner pieces `hook_judge` reuses to read a hook condition's command (exported in `__all__`).
 - `matching_hooks(paths, tool_name, inner) -> list[Hook]` — matching command hooks from
   account then project settings, conditions evaluated on `inner`, each command once.
 - `run_hook(hook, payload, env) -> Verdict`, `combine(verdicts) -> Verdict`.
 - `judge(payload, env, inner=None) -> Verdict | None`, `render(verdict) -> (code, stdout,
-  stderr)` (both in `proc_lib.hook_judge`, reachable from `claude_hook`),
+  stderr)` (both in `proc_lib.hook_judge`),
   `main(...) -> int` (in `claude_hook`) — the hook.
 - `install(config_dir, base)`, `uninstall(config_dir, base)`, `status(config_dir)`,
   `ensure(base, env) -> note | None`.
@@ -155,7 +158,7 @@ is nothing to unwrap.
 ## Invariants
 - No import from `proc_lib.core` or `proc_lib.cli` (the engine imports this module).
 - `proc_lib/claude_hook.py` imports only `os` and `sys` at module level and `proc_lib.hook_judge`
-  only inside `main`/`__getattr__`; a Bash call without a `proc start` prefix never imports
+  only inside `main`; a Bash call without a `proc start` prefix never imports
   `hook_judge`.
 - No project, path or hook name is written in this module: the hooks come only from the
   active account's and project's settings files.

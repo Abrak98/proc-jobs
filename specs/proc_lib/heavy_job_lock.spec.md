@@ -28,7 +28,7 @@ check/claim pair `proc start --heavy` uses around a detached `Popen`.
 - **`check_free()`/`claim()` split, not one atomic call, for the `proc start --heavy`
   integration.** The lock must be claimed under the *launched job's* PID, which is only known
   after `Popen()` returns — so the check happens before launch (fail fast, don't spawn a
-  process that will immediately conflict) and the claim happens after (`core.cmd_start`).
+  process that will immediately conflict) and the claim happens after (`commands.cmd_start`).
 - **Same-process re-entry is a pass-through, not a deadlock.** `acquire()` detects its own PID
   already holding its own lockfile and yields without re-claiming or erroring — a nested
   `with acquire("x")` inside code already holding that same lock must not deadlock or raise.
@@ -114,8 +114,8 @@ n/a
 
 ## Dependencies
 None within `proc_lib` other than the late-bound read of `proc_lib.core.BASE` (see State) —
-deliberately not a module-level import, to avoid a circular dependency with `core.py`, which
-imports `heavy_job_lock` at module level.
+deliberately not a module-level import: `proc_lib.core` imports the modules that use this one,
+so a load-time import here would be circular.
 
 ## Test cases
 - GIVEN no existing lock WHEN `check_free()` runs THEN it returns cleanly

@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from proc_lib import core, launcher
+from proc_lib import commands, core, launcher, registry
 
-from .conftest import REAL_ENSURE
+REAL_ENSURE = launcher.ensure
 
 
 class Fake:
-    """Scripted stand-in for launcher._run; records every call."""
+    """Scripted stand-in for the commands the launcher runs; records every call."""
 
     def __init__(self, systemd=True, crontab="", cron_daemon=True, crontab_bin=True):
         self.systemd = systemd
@@ -58,7 +59,7 @@ def home(tmp_path, monkeypatch):
 
 
 def use(monkeypatch, fake):
-    monkeypatch.setattr(launcher, "_run", fake)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: fake(argv, kwargs.get("input")))
     return fake
 
 
@@ -66,7 +67,7 @@ def use(monkeypatch, fake):
 def test_systemd_works_without_bus_environment(home, monkeypatch, operation):
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
-    monkeypatch.setattr(launcher.os, "getuid", lambda: 12345)
+    monkeypatch.setattr(os, "getuid", lambda: 12345)
     is_dir = Path.is_dir
     monkeypatch.setattr(
         Path, "is_dir", lambda path: path == Path("/run/user/12345") or is_dir(path)
@@ -83,12 +84,12 @@ def test_systemd_works_without_bus_environment(home, monkeypatch, operation):
             assert kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/12345/bus"
         return fake(argv, kwargs.get("input"))
 
-    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     st = launcher.install(core.BASE) if operation == "install" else getattr(launcher, operation)()
     assert st.ok if operation != "uninstall" else st.detail == "removed"
     assert any(argv[:2] == ["systemctl", "--user"] for argv in fake.calls)
-    assert "XDG_RUNTIME_DIR" not in launcher.os.environ
-    assert "DBUS_SESSION_BUS_ADDRESS" not in launcher.os.environ
+    assert "XDG_RUNTIME_DIR" not in os.environ
+    assert "DBUS_SESSION_BUS_ADDRESS" not in os.environ
 
 
 @pytest.mark.parametrize(
@@ -116,9 +117,9 @@ def test_systemd_preserves_environment_and_bus_failure(
             monkeypatch.delenv(key, raising=False)
         else:
             monkeypatch.setenv(key, value)
-    monkeypatch.setattr(launcher.os, "getuid", lambda: 12345)
+    monkeypatch.setattr(os, "getuid", lambda: 12345)
     monkeypatch.setattr(Path, "is_dir", lambda path: directory_exists)
-    original_env = launcher.os.environ.copy()
+    original_env = os.environ.copy()
     unit_dir = home / ".config/systemd/user"
     unit_dir.mkdir(parents=True)
     (unit_dir / launcher.TIMER).touch()
@@ -131,20 +132,24 @@ def test_systemd_preserves_environment_and_bus_failure(
             argv, 1, "", "Failed to connect to bus: Connection refused"
         )
 
-    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     st = launcher.status()
     assert not st.ok and st.backend == "systemd"
     assert "Failed to connect to bus: Connection refused" in st.detail
-    assert launcher.os.environ == original_env
+    assert os.environ == original_env
 
 
-def test_other_helpers_inherit_environment(monkeypatch):
+def test_other_helpers_inherit_environment(home, monkeypatch):
+    seen = []
+
     def run(argv, **kwargs):
+        seen.append(argv)
         assert kwargs["env"] is None
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(launcher.subprocess, "run", run)
-    assert launcher._run(["crontab", "-l"]).returncode == 0
+    monkeypatch.setattr(subprocess, "run", run)
+    assert launcher.status().backend is None
+    assert seen == [["crontab", "-l"]]
 
 
 @pytest.mark.parametrize("failed_command", ["disable", "daemon-reload"])
@@ -158,7 +163,7 @@ def test_uninstall_reports_systemd_failure(home, monkeypatch, failed_command):
             return subprocess.CompletedProcess(argv, 1, "", "Failed to connect to bus: refused")
         return fake(argv, stdin)
 
-    monkeypatch.setattr(launcher, "_run", run)
+    use(monkeypatch, run)
     with pytest.raises(launcher.LauncherError, match="Failed to connect to bus: refused"):
         launcher.uninstall()
     assert (home / ".config/systemd/user" / launcher.TIMER).exists() == (
@@ -169,6 +174,7 @@ def test_uninstall_reports_systemd_failure(home, monkeypatch, failed_command):
 def test_install_writes_units_and_enables_timer(home, monkeypatch):
     fake = use(monkeypatch, Fake())
     st = launcher.install(core.BASE)
+    assert isinstance(st, launcher.Status)
     assert st.backend == "systemd" and st.ok
     unit = (home / ".config/systemd/user/proc-launch.service").read_text()
     assert f"PROC_HOME={core.BASE}" in unit
@@ -231,7 +237,7 @@ def test_status_reports_not_installed_and_broken_timer(home, monkeypatch):
     use(monkeypatch, Fake())
     assert not launcher.status().ok and launcher.status().backend is None
     launcher.install(core.BASE)
-    use(monkeypatch, Fake())  # timer files exist but systemd says disabled
+    use(monkeypatch, Fake())
     st = launcher.status()
     assert st.backend == "systemd" and not st.ok
 
@@ -254,8 +260,8 @@ def test_start_at_fails_loudly_when_no_launcher_works(monkeypatch, capsys):
     monkeypatch.setattr(launcher, "ensure", broken)
     from .conftest import start
 
-    assert start("nol", "true", at="2026-10-23T13:19:00Z") == core.EXIT_LAUNCHER
-    assert core._load("nol") is None
+    assert start("nol", "true", at="2026-10-23T13:19:00Z") == registry.EXIT_LAUNCHER
+    assert registry.load_record("nol") is None
     assert "nothing" in capsys.readouterr().err
 
 
@@ -274,7 +280,6 @@ def test_status_reports_both_launchers_as_a_fault_naming_the_line(home, monkeypa
     fake.crontab = f"{line}\n"
     st = launcher.status()
     assert not st.ok and "leftover-cmd" in st.detail
-    assert core.cmd_launcher(type("A", (), {"action": "status"})()) == core.EXIT_LAUNCHER
+    assert commands.cmd_launcher(type("A", (), {"action": "status"})()) == registry.EXIT_LAUNCHER
     assert "leftover-cmd" in capsys.readouterr().out
-    # ensure repairs it
     assert REAL_ENSURE(core.BASE).ok and launcher.CRON_MARKER not in fake.crontab

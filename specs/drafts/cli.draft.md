@@ -12,7 +12,7 @@ modules. `cli.py` is the argparse front end; documented as its own spec so the m
 
 ## Clarifications (Q/A from chat)
 - Q: Does `cli.py` own any state or business logic of its own?
-  A: No — verified by reading the file: every subparser's `set_defaults(func=core.cmd_*)`
+  A: No — verified by reading the file: every subparser's `set_defaults(func=commands.cmd_*)`
     delegates straight to `core`; `cli.py`'s only logic is argument-shape definition and the
     top-level `KeyboardInterrupt`/`BrokenPipeError` handling in `main()`.
 

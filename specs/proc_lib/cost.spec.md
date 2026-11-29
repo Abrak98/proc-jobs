@@ -42,6 +42,7 @@ line to proc's own daily file, and raises one alert per day when it exceeds its 
   record, the bounds) in its environment.
 - **Measuring never breaks the supervisor.** A write failure prints one stderr line and the
   pass returns 0.
+- **A failed alert command frees the day's stamp.** When the command cannot start, the stamp is removed, so a fixed command still posts the same day.
 
 ## Rejected alternatives
 - **A resident collector or a scan of job records for cost.** Rejected: the audit that
@@ -67,6 +68,8 @@ line to proc's own daily file, and raises one alert per day when it exceeds its 
 - `over_bounds(stats, bounds) -> list[str]`.
 - `append_line(base, record, today=None)` — the O_APPEND write plus the daily prune.
 - `alert_command(base=None) -> list[str] | None`, `raise_alert(base, path, record, bound) -> bool`.
+- `is_default_home(base) -> bool` — whether `base` is the default registry (`~/.local/state/proc`); the
+  user's alert and history settings apply to that registry only.
 - `finish_launch_due(base, probe, *, entries, launched, failed, finalised, lock_wait_s,
   lock_hold_s)` — build the line, apply the bounds, append, alert; never raises.
 

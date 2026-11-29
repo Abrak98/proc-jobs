@@ -1,25 +1,36 @@
-# Public release: how a change reaches the public repository
+# Public release: guards and settings of the public repository
 
 The maintained tree lives in a private repository. The public repository,
 `Abrak98/proc-jobs`, holds the same tree as a separate history that starts from one clean
-commit; the private history is never pushed to it. Every later change travels the one path below,
-and each step is a guard that refuses a bad change before it is public.
+commit; the private history is never pushed to it. Every later change travels the path in the processes below.
 
-## Path of a change
+## Processes
 
-1. The change is made, tested and merged into the private main branch as usual.
-2. From a checkout of the private main branch, with a clean tree, the maintainer runs
-   `scripts/export_public.sh <public clone>`. The script puts the whole current tree into one
-   commit on a new `sync-<sha>` branch of the public clone, authored with the maintainer's GitHub
-   no-reply address, pushes the branch and opens a pull request.
-3. The push passes the maintainer's pre-push hook first: `gitleaks` and the deny-list scan
-   (`scripts/denylist_check.py`) over the pushed commits. A finding refuses the push; the
-   fix is made in the private repository and the export is run again.
-4. The pull request must pass the required checks `secrets` (gitleaks over the full history),
-   `denylist` (the deny-list scan over the full history, from the encrypted `DENYLIST` secret),
-   `gates` and `floor (3.12)` / `floor (3.13)` (lint, tests on both interpreters).
-5. The maintainer squash-merges the pull request. The public main branch stays linear and takes
-   no direct push, no force-push and no deletion.
+The steps of a change reaching the public repository are written in `docs/processes/`:
+[public-release.md](processes/public-release.md) (the path of a change),
+[weekly-transfer.md](processes/weekly-transfer.md) (the weekly run) and
+[merge-transfer.md](processes/merge-transfer.md) (merging the transfer pull request). Each step is
+a guard that refuses a bad change before it is public.
+
+## What stays private, and where the review happens
+
+The transfer's own tooling (`scripts/public_transfer.py`, `scripts/export_public.sh`, its test)
+and the list that names it, `.transfer-private`, are deleted from the staged tree: they exist only
+in the private repository. The rule is that file, and nothing else; the audit has no exception list.
+
+The maintainer reviews a transfer as a draft pull request inside the private repository, from
+`transfer-<tree>` into the branch `public-mirror`, which holds exactly the public main tip. The
+public repository receives a branch and a pull request only after his yes
+([weekly-transfer.md](processes/weekly-transfer.md), [merge-transfer.md](processes/merge-transfer.md)).
+
+## Where the `public-guard` workflow runs
+
+`.github/workflows/public-guard.yml` runs only in the public repository: both jobs (`secrets` and
+`denylist`) carry the condition `github.repository == 'Abrak98/proc-jobs'`, so a push to the
+private repository starts no run of it. Both jobs belong to the public copy because they exist
+to keep the public history clean, and the private history is not meant to pass them (it holds
+deny-listed words by design). In the public repository nothing is conditional: both jobs run on
+every push and pull request and fail closed.
 
 ## Settings in force on the public repository
 

@@ -56,7 +56,7 @@ test_impact_enabled = false
 
 # --- Observability gate (headspec-telemetry-check) -----------------------------------
 # The ONE module allowed to construct loggers. Empty disables that check.
-logger_module = ""
+logger_module = "src/proc_lib/project_log.py"
 # Where run telemetry is stored; must be gitignored and untracked. Empty disables.
 telemetry_dir = ""
 # Retention bound in days for telemetry_dir. 0 with an empty telemetry_dir = off.

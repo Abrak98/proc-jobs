@@ -29,26 +29,9 @@ uv run ruff check src/ tests/
 uv run ruff format src/ tests/
 ```
 
-## Making a change
+## Making a change and sending a pull request
 
-1. Open an issue first for anything beyond a trivial fix — `proc` is a small, deliberately
-   "dumb" supervisor (see `VISION.md` Non-goals); a short discussion up front avoids a PR
-   built on scope the maintainer wouldn't take.
-2. Add or update a test for the behavior you're changing.
-3. If the change touches `src/proc_lib/core.py`, `cli.py`, or `heavy_job_lock.py`, update the
-   matching spec under `specs/proc_lib/` in the same PR — every source file under `src/`
-   declares a `# spec: <path>` header, and the spec is the permanent contract, not the code
-   comments.
-4. `uv run pytest -q` and `uv run ruff check src/ tests/` must both be clean before you open the PR.
-
-## Pull requests
-
-`main` is protected: nothing is pushed to it directly, every change arrives as a pull request
-from a branch in your fork, and it is merged by squash so history stays linear. A pull request
-merges only when these checks pass: `secrets`, `denylist`, `gates`, `floor (3.12)` and
-`floor (3.13)`. The `denylist` check needs an encrypted secret that GitHub withholds from forks,
-so it shows red on a fork's pull request; the maintainer re-runs the same scan locally and merges
-it himself.
+The steps, from the issue to the merge, are in [docs/processes/contribution.md](docs/processes/contribution.md).
 
 ## Reporting a security issue
 
@@ -56,10 +39,12 @@ Don't open a public issue for a vulnerability — see [SECURITY.md](SECURITY.md)
 
 ## Code style
 
-- No comments explaining *what* code does — names should carry that. A comment earns its place
-  only when it explains a non-obvious *why* (a workaround, an invariant, a constraint from
-  outside the code) — see the existing docstrings in `core.py` for the standard this repo holds
-  itself to.
+- No `#` comments in source files — names carry the *what*, and the non-obvious *why* (a
+  workaround, an invariant, a constraint from outside the code, a measurement) goes into the
+  owning spec's `Rationale / Key decisions`. A module has a docstring that describes it; only
+  the names a module lists in `__all__` carry docstrings.
+- A module's interface is its `__all__`: tests and other modules use a module only through
+  it.
 - Match the existing test-naming convention: `test_<behavior>_<condition>` describing the
   observable outcome, not the implementation.
 

@@ -4,6 +4,7 @@ read only it, the lock-free single-record reads, and the job cost the wrapper re
 from __future__ import annotations
 
 import builtins
+import contextlib
 import json
 import os
 import subprocess
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from proc_lib import cli, core, cost, launcher
+from proc_lib import cli, commands, core, cost, procfs, registry, spawn
 
 from .conftest import ns, start, wait_terminal
 
@@ -27,7 +28,7 @@ def iso(ts: float) -> str:
 @pytest.fixture
 def clock(monkeypatch):
     now = [T0]
-    monkeypatch.setattr(core, "_now", lambda: now[0])
+    monkeypatch.setattr(core, "now", lambda: now[0])
     return now
 
 
@@ -55,36 +56,33 @@ def finished_job(name: str) -> None:
     wait_terminal(name)
 
 
-# --- the index is kept by the write that changes a job's state -------------- #
-
-
 def test_start_puts_a_running_job_in_the_index_and_finishing_takes_it_out(monkeypatch):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-a")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-a")
     start("run1", "bash", "-c", "sleep 30")
     entry = index_jobs()["run1"]
-    meta = core._load("run1")
-    assert entry["status"] == core.RUNNING
+    meta = registry.load_record("run1")
+    assert entry["status"] == registry.RUNNING
     assert entry["pid"] == meta["pid"] and entry["st"] == meta["pid_starttime"]
     assert entry["owner"] == {"session": "sess-a"}
-    core.cmd_kill(ns(name="run1", force=True))
+    commands.cmd_kill(ns(name="run1", force=True))
     assert "run1" not in index_jobs()
     start("run2", "bash", "-c", "exit 0")
-    wait_terminal("run2")  # the reconcile that sees the exit records it in the index
+    wait_terminal("run2")
     assert "run2" not in index_jobs()
 
 
 def test_scheduled_job_is_indexed_with_its_time_and_leaves_when_cancelled(clock):
     start("sch", "true", at=iso(T0 + 600))
-    assert index_jobs()["sch"] == {"status": core.SCHEDULED, "scheduled_ts": T0 + 600}
-    core.cmd_reschedule(ns(name="sch", at=iso(T0 + 900)))
+    assert index_jobs()["sch"] == {"status": registry.SCHEDULED, "scheduled_ts": T0 + 600}
+    commands.cmd_reschedule(ns(name="sch", at=iso(T0 + 900)))
     assert index_jobs()["sch"]["scheduled_ts"] == T0 + 900
-    core.cmd_kill(ns(name="sch", force=False))
+    commands.cmd_kill(ns(name="sch", force=False))
     assert "sch" not in index_jobs()
 
 
 def test_rm_drops_the_index_entry():
     start("gone", "bash", "-c", "sleep 30")
-    core.cmd_rm(ns(name=["gone"], force=True))
+    commands.cmd_rm(ns(name=["gone"], force=True))
     assert "gone" not in index_jobs()
 
 
@@ -92,7 +90,7 @@ def test_a_job_going_live_is_indexed_before_its_record_and_leaving_live_after(mo
     """Crash safety of the pair of writes: a crash between them may leave a finished job
     listed as live, never a live job the index does not know."""
     order: list[str] = []
-    real_set, real_replace = core._index_set, os.replace
+    real_set, real_replace = registry.index_set, os.replace
 
     def set_spy(name, entry):
         order.append(f"index:{'live' if entry else 'out'}")
@@ -103,56 +101,55 @@ def test_a_job_going_live_is_indexed_before_its_record_and_leaving_live_after(mo
             order.append("record")
         real_replace(src, dst)
 
-    monkeypatch.setattr(core, "_index_set", set_spy)
-    monkeypatch.setattr(core.os, "replace", replace_spy)
-    live = {"name": "o", "status": core.RUNNING, "pid": 1, "pid_starttime": 1}
-    core._save(live)
-    core._save(dict(live, status=core.EXITED))
+    monkeypatch.setattr(core, "index_set", set_spy)
+    monkeypatch.setattr(os, "replace", replace_spy)
+    live = {"name": "o", "status": registry.RUNNING, "pid": 1, "pid_starttime": 1}
+    registry.save_record(live)
+    registry.save_record(dict(live, status=registry.EXITED))
     assert order == ["index:live", "record", "record", "index:out"]
 
 
 def test_a_missing_or_corrupt_index_is_rebuilt_from_the_records(monkeypatch):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-b")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-b")
     start("keep", "bash", "-c", "sleep 30")
     finished_job("done")
     idx = core.BASE / ".live-index"
     idx.unlink()
-    assert core._live_index().keys() == {"keep"}
+    assert registry.live_index().keys() == {"keep"}
     idx.write_text("{not json")
-    assert core._live_index().keys() == {"keep"}
+    assert registry.live_index().keys() == {"keep"}
     idx.write_text(json.dumps({"version": 999, "jobs": {"x": {}}}))
-    assert core._live_index().keys() == {"keep"}
-    core.cmd_kill(ns(name="keep", force=True))
+    assert registry.live_index().keys() == {"keep"}
+    commands.cmd_kill(ns(name="keep", force=True))
 
 
 def test_reindex_rebuilds_index_and_session_lists(capsys, monkeypatch):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-c")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-c")
     start("r1", "true")
     wait_terminal("r1")
     (core.BASE / "sessions" / "sess-c").unlink()
     assert cli.main(["reindex"]) == 0
     assert "reindexed" in capsys.readouterr().out
-    assert core._session_names("sess-c") == ["r1"]
+    assert registry.session_names("sess-c") == ["r1"]
+    assert commands.cmd_reindex(ns()) == 0
+    assert "reindexed: 0 live job(s)" in capsys.readouterr().out
 
 
 def test_index_file_is_never_taken_for_a_record():
     start("a", "bash", "-c", "sleep 30")
     assert [p.name for p in core.BASE.glob("*.json")] == ["a.json"]
-    core.cmd_kill(ns(name="a", force=True))
+    commands.cmd_kill(ns(name="a", force=True))
 
 
 def test_session_list_has_every_job_the_session_started(monkeypatch):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "s/../1")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "s/../1")
     start("one", "true")
     start("two", "bash", "-c", "sleep 30")
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "other")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "other")
     start("three", "true")
-    assert core._session_names("s/../1") == ["one", "two"]
+    assert registry.session_names("s/../1") == ["one", "two"]
     assert all("/" not in p.name for p in (core.BASE / "sessions").iterdir())
-    core.cmd_kill(ns(name="two", force=True))
-
-
-# --- launch-due reads only the live set --------------------------------------- #
+    commands.cmd_kill(ns(name="two", force=True))
 
 
 def test_launch_due_with_nothing_due_opens_no_job_record(clock, opened):
@@ -160,10 +157,10 @@ def test_launch_due_with_nothing_due_opens_no_job_record(clock, opened):
     start("later", "true", at=iso(T0 + 3600))
     start("alive", "bash", "-c", "sleep 30")
     opened.clear()
-    assert core.cmd_launch_due(ns()) == 0
+    assert commands.cmd_launch_due(ns()) == 0
     assert not [n for n in opened if n.endswith(".json")]
     assert ".live-index" in opened
-    core.cmd_kill(ns(name="alive", force=True))
+    commands.cmd_kill(ns(name="alive", force=True))
 
 
 def test_launch_due_opens_only_the_due_record(clock, opened):
@@ -172,7 +169,7 @@ def test_launch_due_opens_only_the_due_record(clock, opened):
     start("now", "true", at=iso(T0 + 10))
     clock[0] = T0 + 11
     opened.clear()
-    core.cmd_launch_due(ns())
+    commands.cmd_launch_due(ns())
     assert {n for n in opened if n.endswith(".json")} == {"now.json"}
     wait_terminal("now")
 
@@ -180,53 +177,53 @@ def test_launch_due_opens_only_the_due_record(clock, opened):
 def test_launch_due_takes_the_lock_only_around_flips(clock, monkeypatch):
     start("l1", "true", at=iso(T0 + 3600))
     locks: list[int] = []
-    real = core._with_lock
-    monkeypatch.setattr(core, "_with_lock", lambda fn: (locks.append(1), real(fn))[1])
-    core.cmd_launch_due(ns())
-    assert locks == []  # nothing due, nothing dead: no lock at all
+    real = registry.with_lock
+    monkeypatch.setattr(core, "with_lock", lambda fn: (locks.append(1), real(fn))[1])
+    commands.cmd_launch_due(ns())
+    assert locks == []
     start("l2", "true", at=iso(T0 + 5))
     locks.clear()
     clock[0] = T0 + 6
-    core.cmd_launch_due(ns())
-    assert len(locks) == 1  # one flip, one lock section
+    commands.cmd_launch_due(ns())
+    assert len(locks) == 1
     wait_terminal("l2")
 
 
 def test_launch_due_finalises_a_job_that_died_and_removes_it_from_the_index(clock):
     start("died", "bash", "-c", "exit 0")
-    m = core._load("died")
+    m = registry.load_record("died")
     end = time.time() + 5
-    while core._alive(m["pid"], m["pid_starttime"]) and time.time() < end:
+    while procfs.is_alive(m["pid"], m["pid_starttime"]) and time.time() < end:
         time.sleep(0.02)
-    assert core._load("died")["status"] == core.RUNNING  # nobody reconciled it yet
+    assert registry.load_record("died")["status"] == registry.RUNNING
     assert "died" in index_jobs()
-    core.cmd_launch_due(ns())
-    assert core._load("died")["status"] == core.EXITED
+    commands.cmd_launch_due(ns())
+    assert registry.load_record("died")["status"] == registry.EXITED
     assert "died" not in index_jobs()
 
 
 def test_launch_due_rearms_a_job_that_asked_for_a_next_run_and_ended(clock, monkeypatch):
     start("loop", "bash", "-c", "sleep 30")
-    monkeypatch.setenv(core.ENV_JOB_NAME, "loop")
+    monkeypatch.setenv(registry.ENV_JOB_NAME, "loop")
     assert start("loop", "echo", "again", at=iso(T0 + 600)) == 0
     assert index_jobs()["loop"]["nxt"] is True
-    core._signal_session(core._load("loop")["pid"], 15)
-    m = core._load("loop")
+    procfs.signal_session(registry.load_record("loop")["pid"], 15)
+    m = registry.load_record("loop")
     end = time.time() + 5
-    while core._alive(m["pid"], m["pid_starttime"]) and time.time() < end:
+    while procfs.is_alive(m["pid"], m["pid_starttime"]) and time.time() < end:
         time.sleep(0.02)
-    core.cmd_launch_due(ns())
-    assert core._load("loop")["status"] == core.SCHEDULED
-    assert index_jobs()["loop"] == {"status": core.SCHEDULED, "scheduled_ts": T0 + 600}
+    commands.cmd_launch_due(ns())
+    assert registry.load_record("loop")["status"] == registry.SCHEDULED
+    assert index_jobs()["loop"] == {"status": registry.SCHEDULED, "scheduled_ts": T0 + 600}
 
 
 def test_launch_due_does_not_signal_a_reused_pid(clock, monkeypatch):
     """A running entry whose pid now belongs to another process (starttime differs) is
     finalised as ended; nothing is signalled."""
-    core._save(
+    registry.save_record(
         {
             "name": "reused",
-            "status": core.RUNNING,
+            "status": registry.RUNNING,
             "pid": os.getpid(),
             "pid_starttime": 1,
             "log_path": str(core.BASE / "reused.log"),
@@ -234,18 +231,15 @@ def test_launch_due_does_not_signal_a_reused_pid(clock, monkeypatch):
     )
     signals: list[tuple[int, int]] = []
     real_kill = os.kill
-    monkeypatch.setattr(core.os, "kill", lambda p, s: (signals.append((p, s)), real_kill(p, s))[1])
-    core.cmd_launch_due(ns())
-    assert core._load("reused")["status"] == core.EXITED
+    monkeypatch.setattr(os, "kill", lambda p, s: (signals.append((p, s)), real_kill(p, s))[1])
+    commands.cmd_launch_due(ns())
+    assert registry.load_record("reused")["status"] == registry.EXITED
     assert all(sig == 0 for _pid, sig in signals)
 
 
 def test_launch_due_main_fast_path_skips_the_argument_parser(clock, monkeypatch):
     monkeypatch.setattr(cli, "build_parser", lambda: pytest.fail("parser built"))
     assert cli.main(["launch-due"]) == 0
-
-
-# --- proc list ---------------------------------------------------------------- #
 
 
 def names(capsys) -> list[str]:
@@ -258,47 +252,47 @@ def test_list_defaults_to_live_jobs_and_never_opens_a_finished_record(clock, ope
     start("sched", "true", at=iso(T0 + 3600))
     capsys.readouterr()
     opened.clear()
-    assert core.cmd_list(ns(json=True)) == 0
+    assert commands.cmd_list(ns(json=True)) == 0
     assert names(capsys) == ["alive", "sched"]
     assert "ended.json" not in opened
-    core.cmd_kill(ns(name="alive", force=True))
+    commands.cmd_kill(ns(name="alive", force=True))
 
 
 def test_list_filters(clock, capsys, monkeypatch):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-l")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-l")
     finished_job("ended")
     start("alive", "bash", "-c", "sleep 30")
     start("sched", "true", at=iso(T0 + 3600))
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-m")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-m")
     start("other", "true", at=iso(T0 + 7200))
     capsys.readouterr()
-    core.cmd_list(ns(json=True, running=True))
+    commands.cmd_list(ns(json=True, running=True))
     assert names(capsys) == ["alive"]
-    core.cmd_list(ns(json=True, scheduled=True))
+    commands.cmd_list(ns(json=True, scheduled=True))
     assert names(capsys) == ["sched", "other"]
-    core.cmd_list(ns(json=True, running=True, scheduled=True))
+    commands.cmd_list(ns(json=True, running=True, scheduled=True))
     assert names(capsys) == ["alive", "sched", "other"]
-    core.cmd_list(ns(json=True, session="sess-l"))  # any state
+    commands.cmd_list(ns(json=True, session="sess-l"))
     assert sorted(names(capsys)) == ["alive", "ended", "sched"]
-    core.cmd_list(ns(json=True, session="sess-l", running=True))
+    commands.cmd_list(ns(json=True, session="sess-l", running=True))
     assert names(capsys) == ["alive"]
-    core.cmd_list(ns(json=True, all=True))
+    commands.cmd_list(ns(json=True, all=True))
     assert sorted(names(capsys)) == ["alive", "ended", "other", "sched"]
-    core.cmd_list(ns(json=True, session="nobody"))
+    commands.cmd_list(ns(json=True, session="nobody"))
     assert names(capsys) == []
-    core.cmd_kill(ns(name="alive", force=True))
+    commands.cmd_kill(ns(name="alive", force=True))
 
 
 def test_list_finalises_a_dead_running_job_and_hides_it(capsys):
     start("quick", "bash", "-c", "exit 0")
-    m = core._load("quick")
+    m = registry.load_record("quick")
     end = time.time() + 5
-    while core._alive(m["pid"], m["pid_starttime"]) and time.time() < end:
+    while procfs.is_alive(m["pid"], m["pid_starttime"]) and time.time() < end:
         time.sleep(0.02)
     capsys.readouterr()
-    core.cmd_list(ns(json=True))
+    commands.cmd_list(ns(json=True))
     assert names(capsys) == []
-    assert core._load("quick")["status"] == core.EXITED
+    assert registry.load_record("quick")["status"] == registry.EXITED
 
 
 def records_opened(opened) -> list[str]:
@@ -306,11 +300,11 @@ def records_opened(opened) -> list[str]:
 
 
 def test_list_running_with_a_session_reads_only_the_index(clock, monkeypatch, opened, capsys):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-a")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-a")
     finished_job("ended")
     start("alive", "bash", "-c", "sleep 30")
     start("sched", "true", at=iso(T0 + 3600))
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-b")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-b")
     start("other", "bash", "-c", "sleep 30")
     capsys.readouterr()
     for kw in (
@@ -321,35 +315,35 @@ def test_list_running_with_a_session_reads_only_the_index(clock, monkeypatch, op
         {},
     ):
         opened.clear()
-        assert core.cmd_list(ns(json=True, **kw)) == 0
+        assert commands.cmd_list(ns(json=True, **kw)) == 0
         rows = json.loads(capsys.readouterr().out)
         assert rows
         assert records_opened(opened) == [], kw
     opened.clear()
-    core.cmd_list(ns(json=True, running=True, session="sess-a"))
+    commands.cmd_list(ns(json=True, running=True, session="sess-a"))
     assert names(capsys) == ["alive"]
-    core.cmd_kill(ns(name="alive", force=True))
-    core.cmd_kill(ns(name="other", force=True))
+    commands.cmd_kill(ns(name="alive", force=True))
+    commands.cmd_kill(ns(name="other", force=True))
 
 
 def test_list_json_carries_only_what_a_caller_filters_and_shows(clock, monkeypatch, capsys):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-a")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-a")
     start("alive", "bash", "-c", "sleep 30", env=["SECRET_KEY=hunter2"])
     start("sched", "true", at=iso(T0 + 3600))
     capsys.readouterr()
-    core.cmd_list(ns(json=True))
+    commands.cmd_list(ns(json=True))
     rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)}
     keys = {"name", "status", "alive", "exit_code", "pid", "pid_starttime", "owner"}
     assert set(rows["alive"]) == keys | {"start_ts", "elapsed_s"}
     assert set(rows["sched"]) == keys | {"start_ts", "elapsed_s", "scheduled_ts"}
     assert rows["alive"]["owner"] == {"session": "sess-a"}
-    assert rows["alive"]["pid"] == core._load("alive")["pid"]
-    assert rows["alive"]["start_ts"] == core._load("alive")["start_ts"]
+    assert rows["alive"]["pid"] == registry.load_record("alive")["pid"]
+    assert rows["alive"]["start_ts"] == registry.load_record("alive")["start_ts"]
     assert rows["sched"]["scheduled_ts"] == T0 + 3600
-    core.cmd_list(ns(json=True, full=True))
+    commands.cmd_list(ns(json=True, full=True))
     full = {r["name"]: r for r in json.loads(capsys.readouterr().out)}
     assert full["alive"]["cmd"] and "env" in full["alive"] and "log_path" in full["alive"]
-    core.cmd_kill(ns(name="alive", force=True))
+    commands.cmd_kill(ns(name="alive", force=True))
 
 
 def test_list_full_and_table_open_only_the_live_records(clock, opened, capsys):
@@ -358,20 +352,23 @@ def test_list_full_and_table_open_only_the_live_records(clock, opened, capsys):
     capsys.readouterr()
     for kw in ({"json": True, "full": True}, {"json": False}):
         opened.clear()
-        core.cmd_list(ns(running=True, **kw))
+        commands.cmd_list(ns(running=True, **kw))
         assert records_opened(opened) == ["alive.json"]
         assert "alive" in capsys.readouterr().out
-    core.cmd_kill(ns(name="alive", force=True))
+    commands.cmd_kill(ns(name="alive", force=True))
 
 
 def test_list_main_fast_path_skips_the_argument_parser(clock, monkeypatch, capsys):
     monkeypatch.setattr(cli, "build_parser", lambda: pytest.fail("parser built"))
     assert cli.main(["list", "--running", "--session", "s", "--json"]) == 0
     assert cli.main(["ls", "--session=s", "--scheduled"]) == 0
-    assert cli._list_args(["--json", "--full"]).full is True
+    assert cli.main(["list", "--json", "--full"]) == 0
 
 
-def test_list_fast_path_leaves_anything_unusual_to_the_parser():
+def test_list_fast_path_leaves_anything_unusual_to_the_parser(monkeypatch, capsys):
+    built = []
+    real = cli.build_parser
+    monkeypatch.setattr(cli, "build_parser", lambda: (built.append(1), real())[1])
     for rest in (
         ["--help"],
         ["--run"],
@@ -380,16 +377,20 @@ def test_list_fast_path_leaves_anything_unusual_to_the_parser():
         ["x"],
         ["--session="],
     ):
-        assert cli._list_args(rest) is None
+        built.clear()
+        with contextlib.suppress(SystemExit):
+            cli.main(["list", *rest])
+        assert built == [1], rest
+    capsys.readouterr()
 
 
 def test_the_index_entry_carries_the_owner_and_start(monkeypatch):
-    monkeypatch.setenv(core.ENV_OWNER_SESSION, "sess-a")
+    monkeypatch.setenv(registry.ENV_OWNER_SESSION, "sess-a")
     start("alive", "bash", "-c", "sleep 30")
-    m = core._load("alive")
+    m = registry.load_record("alive")
     e = index_jobs()["alive"]
     assert e["owner"] == m["owner"] and e["start"] == m["start_ts"]
-    core.cmd_kill(ns(name="alive", force=True))
+    commands.cmd_kill(ns(name="alive", force=True))
 
 
 def test_list_cli_flags_parse():
@@ -399,36 +400,30 @@ def test_list_cli_flags_parse():
     assert (a.running, a.scheduled, a.session, a.all) == (True, True, "x", True)
 
 
-# --- wait / status read one record without the registry lock ------------------ #
-
-
 def test_wait_and_status_take_no_lock_while_the_job_is_simply_running(monkeypatch, capsys):
     start("w", "bash", "-c", "sleep 30")
-    real_lock = core._with_lock
-    monkeypatch.setattr(core, "_with_lock", lambda fn: pytest.fail("registry lock taken"))
-    assert core.cmd_wait(ns(name="w", timeout=0)) == core.EXIT_WAIT_TIMEOUT
-    capsys.readouterr()  # drop what start and wait printed
-    assert core.cmd_status(ns(name="w", json=True)) == 0
+    real_lock = registry.with_lock
+    monkeypatch.setattr(core, "with_lock", lambda fn: pytest.fail("registry lock taken"))
+    assert commands.cmd_wait(ns(name="w", timeout=0)) == registry.EXIT_WAIT_TIMEOUT
+    capsys.readouterr()
+    assert commands.cmd_status(ns(name="w", json=True)) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "running"
-    monkeypatch.setattr(core, "_with_lock", real_lock)
-    core.cmd_kill(ns(name="w", force=True))
+    monkeypatch.setattr(core, "with_lock", real_lock)
+    commands.cmd_kill(ns(name="w", force=True))
 
 
 def test_wait_and_status_on_a_finished_job_take_no_lock(monkeypatch):
     finished_job("fin")
-    monkeypatch.setattr(core, "_with_lock", lambda fn: pytest.fail("registry lock taken"))
-    assert core.cmd_wait(ns(name="fin", timeout=5)) == 0
-    assert core.cmd_status(ns(name="fin")) == 0
-    assert core.cmd_status(ns(name="ghost")) == core.EXIT_NOTFOUND
+    monkeypatch.setattr(core, "with_lock", lambda fn: pytest.fail("registry lock taken"))
+    assert commands.cmd_wait(ns(name="fin", timeout=5)) == 0
+    assert commands.cmd_status(ns(name="fin")) == 0
+    assert commands.cmd_status(ns(name="ghost")) == registry.EXIT_NOTFOUND
 
 
 def test_wait_finalises_a_job_that_ended_while_recorded_running():
     start("end", "bash", "-c", "exit 3")
-    assert core.cmd_wait(ns(name="end", timeout=10)) == core.EXIT_JOB_FAILED
-    assert core._load("end")["exit_code"] == 3
-
-
-# --- the wrapper records the job's cost in .rc, status shows it ---------------- #
+    assert commands.cmd_wait(ns(name="end", timeout=10)) == registry.EXIT_JOB_FAILED
+    assert registry.load_record("end")["exit_code"] == 3
 
 
 def test_parse_rc_reads_code_times_and_io():
@@ -436,7 +431,7 @@ def test_parse_rc_reads_code_times_and_io():
         "7\n0m0.003s 0m0.001s\n1m2.500s 0m0.250s\nio rchar: 100\nio wchar: 20\n"
         "io syscr: 3\nio read_bytes: 4096\nio write_bytes: 0\nio \nio cancelled_write_bytes: 0\n"
     )
-    rc, c = core._parse_rc(text)
+    rc, c = registry.parse_rc(text)
     assert rc == 7
     assert c == {
         "cpu_user_s": 62.5,
@@ -450,9 +445,9 @@ def test_parse_rc_reads_code_times_and_io():
 
 
 def test_parse_rc_of_an_old_sidecar_is_the_code_alone():
-    assert core._parse_rc("5\n") == (5, None)
-    assert core._parse_rc("") == (None, None)
-    assert core._parse_rc("x\n") == (None, None)
+    assert registry.parse_rc("5\n") == (5, None)
+    assert registry.parse_rc("") == (None, None)
+    assert registry.parse_rc("x\n") == (None, None)
 
 
 def test_a_finished_job_record_carries_its_cost(capsys):
@@ -462,9 +457,9 @@ def test_a_finished_job_record_carries_its_cost(capsys):
     c = m["cost"]
     assert c["cpu_user_s"] > 0 and c["rchar"] > 0 and "write_bytes" in c
     capsys.readouterr()
-    core.cmd_status(ns(name="cst"))
+    commands.cmd_status(ns(name="cst"))
     assert any(ln.startswith("  cost: cpu user ") for ln in capsys.readouterr().out.splitlines())
-    assert core._read_rc({"name": "cst"}) == 0
+    assert registry.read_rc({"name": "cst"}) == 0
 
 
 def test_cost_of_a_job_that_reads_a_file_includes_the_file(tmp_path):
@@ -474,29 +469,26 @@ def test_cost_of_a_job_that_reads_a_file_includes_the_file(tmp_path):
     assert wait_terminal("rd")["cost"]["rchar"] >= 3_000_000
 
 
-# --- own scope for launched jobs, unit accounting ------------------------------ #
-
-
 def test_scope_prefix_only_inside_a_systemd_unit(monkeypatch):
     monkeypatch.delenv("INVOCATION_ID", raising=False)
-    assert core._scope_prefix("j") == []
+    assert spawn.scope_prefix("j") == []
     monkeypatch.setenv("INVOCATION_ID", "abc")
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
-    monkeypatch.setattr(core, "_SCOPE_OK", True)
-    prefix = core._scope_prefix("we ird/name")
+    monkeypatch.setattr(core, "SCOPE_OK", True)
+    prefix = spawn.scope_prefix("we ird/name")
     assert prefix[:4] == ["systemd-run", "--user", "--scope", "--quiet"]
     assert prefix[-1] == "--" and "--collect" in prefix
     unit = next(p for p in prefix if p.startswith("--unit="))
     assert unit.startswith("--unit=proc-job-we_ird_name-") and "/" not in unit
     monkeypatch.setattr("shutil.which", lambda name: None)
-    assert core._scope_prefix("j") == []
+    assert spawn.scope_prefix("j") == []
 
 
 def test_no_scope_when_systemd_run_cannot_start_one(monkeypatch):
     """A launcher where the user manager is unreachable starts jobs unscoped."""
     monkeypatch.setenv("INVOCATION_ID", "abc")
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
-    monkeypatch.setattr(core, "_SCOPE_OK", None)
+    monkeypatch.setattr(core, "SCOPE_OK", None)
     calls = []
 
     def failing_run(argv, **kw):
@@ -504,9 +496,9 @@ def test_no_scope_when_systemd_run_cannot_start_one(monkeypatch):
         return subprocess.CompletedProcess(argv, 1, b"", b"Failed to connect to bus")
 
     monkeypatch.setattr("subprocess.run", failing_run)
-    assert core._scope_prefix("j") == []
-    assert core._scope_prefix("k") == []
-    assert len(calls) == 1  # probed once per process
+    assert spawn.scope_prefix("j") == []
+    assert spawn.scope_prefix("k") == []
+    assert len(calls) == 1
     assert calls[0][:3] == ["systemd-run", "--user", "--scope"]
 
 
@@ -515,14 +507,16 @@ def test_stale_index_entries_are_dropped_by_reconcile_and_by_a_launch_pass(clock
     as live; the next reconcile removes it. A scheduled entry the record no longer
     matches is dropped by the pass that finds it due."""
     finished_job("ghost")
-    core._with_lock(lambda: core._index_set("ghost", {"status": core.RUNNING, "pid": 1, "st": 1}))
-    assert "ghost" in index_jobs()
-    core._with_lock(lambda: core._reconcile_and_save("ghost"))
-    assert "ghost" not in index_jobs()
-    core._with_lock(
-        lambda: core._index_set("nothere", {"status": core.SCHEDULED, "scheduled_ts": T0})
+    registry.with_lock(
+        lambda: registry.index_set("ghost", {"status": registry.RUNNING, "pid": 1, "st": 1})
     )
-    core.cmd_launch_due(ns())
+    assert "ghost" in index_jobs()
+    registry.with_lock(lambda: registry.reconcile_and_save("ghost"))
+    assert "ghost" not in index_jobs()
+    registry.with_lock(
+        lambda: registry.index_set("nothere", {"status": registry.SCHEDULED, "scheduled_ts": T0})
+    )
+    commands.cmd_launch_due(ns())
     assert "nothere" not in index_jobs()
 
 
@@ -535,21 +529,14 @@ def test_alert_stamp_is_freed_when_the_command_cannot_start(tmp_path):
     assert cost.raise_alert(tmp_path, "launch-due", {}, {}) is True
 
 
-def test_launcher_unit_turns_io_accounting_on():
-    assert "IOAccounting=yes" in launcher._service_text(core.BASE)
-
-
-# --- cost line and alert of a launch-due pass ----------------------------------- #
-
-
 def cost_lines() -> list[dict]:
     files = sorted((core.BASE / "cost").glob("*.jsonl"))
     return [json.loads(ln) for f in files for ln in f.read_text().splitlines()]
 
 
 def test_launch_due_appends_one_cost_line_per_pass(clock):
-    core.cmd_launch_due(ns())
-    core.cmd_launch_due(ns())
+    commands.cmd_launch_due(ns())
+    commands.cmd_launch_due(ns())
     lines = cost_lines()
     assert len(lines) == 2
     rec = lines[0]
@@ -564,15 +551,15 @@ def test_a_pass_over_its_bound_is_marked_and_alerts_once_a_day(clock, monkeypatc
     marker = tmp_path / "posted"
     (core.BASE / cost.ALERT_CONFIG).write_text(f"sh -c 'echo \"$COST_ALERT_KEY\" >> {marker}'\n")
     monkeypatch.setattr(cost, "LAUNCH_DUE_BOUNDS", {"cpu_s": -1.0})
-    core.cmd_launch_due(ns())
-    core.cmd_launch_due(ns())
+    commands.cmd_launch_due(ns())
+    commands.cmd_launch_due(ns())
     lines = cost_lines()
-    assert [ln["over"] for ln in lines] == [["cpu_s"], ["cpu_s"]]  # every excess is recorded
+    assert [ln["over"] for ln in lines] == [["cpu_s"], ["cpu_s"]]
     end = time.time() + 5
     while not marker.exists() and time.time() < end:
         time.sleep(0.05)
     time.sleep(0.2)
-    assert marker.read_text().splitlines() == ["cost:proc:launch-due"]  # one post
+    assert marker.read_text().splitlines() == ["cost:proc:launch-due"]
     stamps = list((core.BASE / "cost-alert").glob("*/proc.launch-due"))
     assert len(stamps) == 1
 
@@ -581,7 +568,7 @@ def test_no_alert_command_means_no_stamp_and_no_post(clock, monkeypatch, tmp_pat
     monkeypatch.delenv(cost.ALERT_ENV, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setattr(cost, "LAUNCH_DUE_BOUNDS", {"cpu_s": -1.0})
-    core.cmd_launch_due(ns())
+    commands.cmd_launch_due(ns())
     assert cost_lines()[0]["over"] == ["cpu_s"]
     assert not (core.BASE / "cost-alert").exists()
 
@@ -596,8 +583,8 @@ def test_a_scratch_home_posts_nothing_whatever_the_user_configures(clock, monkey
     (tmp_path / "cfg" / "proc").mkdir(parents=True)
     (tmp_path / "cfg" / "proc" / cost.ALERT_CONFIG).write_text(cmd + "\n")
     monkeypatch.setattr(cost, "LAUNCH_DUE_BOUNDS", {"cpu_s": -1.0})
-    core.cmd_launch_due(ns())
-    assert cost_lines()[0]["over"] == ["cpu_s"]  # recorded
+    commands.cmd_launch_due(ns())
+    assert cost_lines()[0]["over"] == ["cpu_s"]
     assert cost.alert_command(core.BASE) is None
     assert not (core.BASE / "cost-alert").exists()
     time.sleep(0.3)
@@ -624,7 +611,7 @@ def test_a_pass_that_started_a_job_is_recorded_without_a_bound(clock, monkeypatc
     monkeypatch.setattr(cost, "LAUNCH_DUE_BOUNDS", {"cpu_s": -1.0})
     start("go", "true", at=iso(T0 + 1))
     clock[0] = T0 + 2
-    core.cmd_launch_due(ns())
+    commands.cmd_launch_due(ns())
     rec = cost_lines()[-1]
     assert rec["launched"] == 1 and "over" not in rec
     wait_terminal("go")
@@ -644,9 +631,6 @@ def test_cost_files_and_stamps_older_than_two_weeks_go_when_a_new_day_starts(tmp
     assert (base / "cost" / "2026-11-12.jsonl").read_text() == '{"a":1}\n'
 
 
-# --- clean ------------------------------------------------------------------------ #
-
-
 def test_clean_seven_days_keeps_recent_and_removes_old_without_the_whole_scan_lock(
     monkeypatch,
 ):
@@ -654,23 +638,23 @@ def test_clean_seven_days_keeps_recent_and_removes_old_without_the_whole_scan_lo
     finished_job("eight")
     finished_job("fresh")
     for name, days in (("six", 6), ("eight", 8)):
-        m = core._load(name)
+        m = registry.load_record(name)
         m["end_ts"] = time.time() - days * 86400
-        core._save(m)
+        registry.save_record(m)
     held: list[int] = []
-    real = core._with_lock
-    monkeypatch.setattr(core, "_with_lock", lambda fn: (held.append(1), real(fn))[1])
-    assert core.cmd_clean(ns(older_than=168)) == 0
-    assert core._load("eight") is None
-    assert core._load("six") is not None and core._load("fresh") is not None
-    assert len(held) == 1  # one lock section for the one removal, none for the scan
+    real = registry.with_lock
+    monkeypatch.setattr(core, "with_lock", lambda fn: (held.append(1), real(fn))[1])
+    assert commands.cmd_clean(ns(older_than=168)) == 0
+    assert registry.load_record("eight") is None
+    assert registry.load_record("six") is not None and registry.load_record("fresh") is not None
+    assert len(held) == 1
 
 
 def test_clean_leaves_a_job_still_marked_running(monkeypatch):
     start("busy", "bash", "-c", "sleep 30")
-    m = core._load("busy")
+    m = registry.load_record("busy")
     m["start_ts"] = time.time() - 30 * 86400
-    core._save(m)
-    core.cmd_clean(ns(older_than=1))
-    assert core._load("busy") is not None
-    core.cmd_kill(ns(name="busy", force=True))
+    registry.save_record(m)
+    commands.cmd_clean(ns(older_than=1))
+    assert registry.load_record("busy") is not None
+    commands.cmd_kill(ns(name="busy", force=True))

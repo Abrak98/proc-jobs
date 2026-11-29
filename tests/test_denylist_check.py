@@ -21,7 +21,6 @@ DENY = "# a comment\n\nsecretword\nre:corp-[0-9]+\n"
 
 
 def _git(repo, *args):
-    # A commit hook exports GIT_DIR and GIT_INDEX_FILE; they would aim this git at the outer repo.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
 

@@ -18,17 +18,17 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
 - **A finished job keeps its flat path for a day, then the daily sweep moves it to a history
   folder.** 99.6 % of a long-lived registry was finished jobs (70,837 files, +2,100 to 11,100
   a day), all in one flat directory, so every listing paid for the whole history. But callers
-  read a job right after `proc wait` (`status`, `tail <job>.log`), so `_save` writes a finished
+  read a job right after `proc wait` (`status`, `tail <job>.log`), so `save_record` writes a finished
   job's record flat like any other and its log, `.rc` and `.rss` stay beside it. The first proc
   call of a UTC day (`housekeeping`, called by `cli.main` except for the Claude hook, which
   stays free of registry reads) moves every flat finished job whose end day is earlier than
   yesterday's date (it ended before the previous UTC day began) into `history/<UTC day of
-  end_ts>/` through `_archive`: log, `.rc` and `.rss` first, the record written there with
+  end_ts>/` through `archive_record`: log, `.rc` and `.rss` first, the record written there with
   `log_path` and `rc_path` repointed, the flat record removed last (a crash between the last two
   leaves a flat terminal copy that wins on read and is moved by the next sweep). Each record is
   re-read under the lock and moved only if still finished and still that old; running and
   scheduled jobs never move. So a finished job keeps its path for at least 24 h and the flat
-  folder holds about two days of finished jobs. `_load`, so `status`, `logs`, `wait`, `rm`,
+  folder holds about two days of finished jobs. `load_record`, so `status`, `logs`, `wait`, `rm`,
   `clean` and `list --all`, finds a job in the flat folder first and then in the history folders
   (at most the retention bound of stat calls). A finished name is still refused by `start`
   until `rm`. A job that asked for a next run is re-armed as `scheduled` and never moved.
@@ -46,7 +46,7 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   to today are scanned; a record file last written before the window is skipped unopened (a record is written at, or after, the end), the rest are opened and
   kept when `end_ts` is inside the window. Running jobs whose process has gone are finalised
   first so a job that just ended is not missed.
-- **`proc archive` is the one-time move of a flat registry**, by the same `_archive`: every
+- **`proc archive` is the one-time move of a flat registry**, by the same `archive_record`: every
   finished record still in the live folder, whatever its age, moves with its files, those past
   the bound are deleted,
   live and scheduled ones stay; a single pass, the lock held per record, rerunnable.
@@ -57,7 +57,7 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   live job to the fields the routine paths need: status, `scheduled_ts`, `pid` and starttime
   (liveness without opening the record), whether it asked for a next run, and its owner and
   start time (everything `list --json` shows, so a live listing opens no record).
-  `_save` keeps it in step with the record under the same lock: a job that goes live or
+  `save_record` keeps it in step with the record under the same lock: a job that goes live or
   changes while live is indexed BEFORE its record is written, a job that stops being live
   leaves the index AFTER, so a crash between the two writes leaves at worst a finished job
   still listed (the next reconcile removes it), never a live job the index does not know. The
@@ -87,7 +87,7 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
 - **The wrapper records the job's cost in `.rc`.** After the job is reaped, the bash wrapper
   writes the exit code (line 1), `times` (CPU of its reaped children, i.e. the job) and its own
   `/proc/<pid>/io`, into which the kernel has folded the reaped job's counters. All builtins:
-  no extra process. `_reconcile` stores them as the record's `cost`; `status` shows them.
+  no extra process. `reconcile` stores them as the record's `cost`; `status` shows them.
 - **The peak RSS comes from GNU time, the job's reaping parent.** Only the parent that reaps a
   child can read its maximum resident size (`wait4` rusage), and bash cannot. When
   `/usr/bin/time` is GNU time (probed once per process; 27 KB, about 1 MB resident per job,
@@ -102,20 +102,28 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   starts, not for `proc start` from a shell or a chat).
 - **PID-reuse guard via `/proc/<pid>/stat` starttime, not PID alone.** A bare `os.kill(pid, 0)`
   cannot distinguish "our job is still alive" from "the PID was recycled by an unrelated
-  process." Every launch captures the kernel starttime (`_capture_starttime`) and every
-  liveness check (`_alive`) demands it match — a mismatch, or a starttime we never captured,
+  process." Every launch captures the kernel starttime (`capture_starttime`) and every
+  liveness check (`is_alive`) demands it match — a mismatch, or a starttime we never captured,
   is treated as not-ours (fail closed, never signal a process we didn't launch).
 - **Session-based signaling, not process-group.** The job is launched with
   `start_new_session=True` so the bash wrapper becomes the session leader. `kill`/escalation
-  signal every live member of that *session* (`_session_members` / `_signal_session`), not
+  signal every live member of that *session* (`session_members` / `signal_session`), not
   `killpg` on the recorded pgid: coreutils `timeout` forks the real command into its own
   process group, so a pgid-only signal would never reach it. Session id is inherited by every
   descendant, survives reparenting to init, and is not touched by `timeout` — the one property
   a signal-delivery mechanism needs here.
+- **Each session member is re-verified right before its signal.** The scan of `/proc`
+  (`session_scan`) records every member's starttime; `signal_member` pins the process with a
+  pidfd (`os.pidfd_open`), re-reads `/proc/<pid>/stat`, and signals through the pidfd
+  (`signal.pidfd_send_signal`) only when starttime and session still match and the process is
+  not dead, so a pid freed and reused between the scan and the signal is never hit. Without
+  pidfd support (an old kernel) the same check runs and a plain `os.kill` follows, leaving a
+  window of microseconds rather than the scan's duration. Known limit, by design: a
+  descendant that calls `setsid()` leaves the session and is no longer reached by `kill`.
 - **`.rc` sidecar for the real exit code.** `proc` is never the parent of the detached job
   across separate CLI invocations, so it cannot `waitpid` for an exit code. The launched
   command is wrapped in a small bash script that captures `$?` and writes it to a `.rc` file
-  before exiting; `_reconcile` reads that file once liveness checks show the job is gone.
+  before exiting; `reconcile` reads that file once liveness checks show the job is gone.
 - **Hard caps on every blocking path.** `logs --follow` auto-stops after
   `FOLLOW_HARD_CAP_SECONDS` (600s); `wait` defaults to a 3600s deadline. Reflects the
   `CLAUDE.md` invariant "never hang" — a supervisor that can itself hang defeats its purpose.
@@ -129,11 +137,11 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   record gets `kill_survivors` (the pids), stderr names them and the exit code is
   `EXIT_KILL_SURVIVORS` (8). A job recorded as killed with live children would hold locks and
   memory nobody accounts for. `rm --force` stops on that code and keeps the record.
-- **Atomic writes via temp-file + `os.replace`.** `_save` never leaves a half-written
-  `<name>.json` visible to a concurrent reader. `_read_rc` reads the first line only, so the
+- **Atomic writes via temp-file + `os.replace`.** `save_record` never leaves a half-written
+  `<name>.json` visible to a concurrent reader. `read_rc` reads the first line only, so the
   cost lines after the exit code never change what an older reader sees.
 - **Verdict line first in human output.** `status` and `wait` print one summary line
-  (`_verdict`) before any detail, because the primary caller is an agent that truncates
+  (`verdict_line`) before any detail, because the primary caller is an agent that truncates
   output (`| head -5`) and must not lose the job's state to the truncation. Machine callers
   get `--json`, whose leading keys are `name`, `status`, `alive`, `exit_code`.
 - **`wait` exit code is a distinct `EXIT_JOB_FAILED` (5), not the job's own rc.** Passing
@@ -151,7 +159,7 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   entry in status `scheduled` and starts nothing. `launch-due`, run each minute by
   `proc_lib.launcher`, starts every due entry. Each flip holds the registry flock, re-reads the
   record and flips it to `running` before releasing, so two overlapping passes start an entry
-  exactly once. After the start it is an ordinary job (`_spawn` is the one launch path, shared
+  exactly once. After the start it is an ordinary job (`spawn_job` is the one launch path, shared
   with an immediate `start`).
 - **A scheduled run keeps the scheduling shell's full environment in a 0600 sidecar**
   (`<name>.schedenv`), not in the registry: a launcher started by systemd or cron has none of
@@ -163,7 +171,7 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   scheduled it (the launcher's own environment names nobody); absent variables mean no `owner`.
 - **A running job sets its own next run (`next_run`).** `start --at` / `reschedule` from inside
   the job (recognised by `PROC_JOB_NAME`, set in every job's environment) records `next_run`
-  on the running entry; `_reconcile` turns the entry into `scheduled` when the run ends.
+  on the running entry; `reconcile` turns the entry into `scheduled` when the run ends.
   `kill` drops it. The log is kept across runs.
 - **No retry of a failed scheduled start.** A start that cannot spawn (missing cwd, no
   `timeout` binary) becomes `exited` with `launch_error` and a line in the log; silently
@@ -244,13 +252,13 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
     `H` hours, from the live folder and the history day folders the window covers.
   A running entry whose process has gone is finalised first (its record is read and saved under
   one lock section, none when nothing is stale). `--json` prints a compact array of
-  `_list_json` objects (`name`, `status`, `alive`, `exit_code`, `pid`, `pid_starttime`,
+  `list_json` objects (`name`, `status`, `alive`, `exit_code`, `pid`, `pid_starttime`,
   `owner`, `start_ts`, `elapsed_s`, plus `scheduled_ts` for a scheduled job); `--full` prints
-  the whole `_status_json` record of each instead.
+  the whole `status_json` record of each instead.
 - `cmd_reindex(args) -> int` — rebuild the index and the session lists from every record.
 - `cmd_status(args) -> int` — read (lock-free) and print one job: the verdict line, then
   `log`/`cmd`/`cwd`/timestamps/`timeout`/`env`/`status`+`exit_code` detail lines;
-  `args.json` prints `_status_json` instead.
+  `args.json` prints `status_json` instead.
 - `cmd_logs(args) -> int` — print or `--follow` a job's log; follow auto-stops on terminal
   status or the hard cap. `args.since` (`--since TS`) keeps only the lines after `TS`, applied
   before `--tail` and to the initial dump of `--follow` (bytes that arrive later are streamed
@@ -265,10 +273,10 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
 - `cmd_wait(args) -> int` — block (polling without the registry lock, not a blocking syscall)
   until the job reaches a terminal status or `args.timeout`/3600s elapses; prints the verdict line; returns 0 only
   for `exited` with rc 0, `EXIT_JOB_FAILED` for any other terminal end.
-- `_verdict(meta) -> str` — the one-line state summary: `NAME: running pid=N for 2h13m`,
+- `verdict_line(meta) -> str` — the one-line state summary: `NAME: running pid=N for 2h13m`,
   `NAME: exited rc=0 after 41m5s` (`rc=?` when unknown), `NAME: killed (timeout) after …`,
   `NAME: killed (proc kill) after …`.
-- `_status_json(meta) -> dict` — `name`, `status`, `alive`, `exit_code`, `pid`, `elapsed_s`,
+- `status_json(meta) -> dict` — `name`, `status`, `alive`, `exit_code`, `pid`, `elapsed_s`,
   `log_path` first, then every other stored field unchanged.
 - `cmd_kill(args) -> int` — SIGTERM-then-grace-then-SIGKILL (or immediate SIGKILL with
   `--force`) every live member of the job's session; finalizes status to `KILLED` only once the session is
@@ -278,14 +286,14 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
 - `cmd_clean(args) -> int` — remove all terminal jobs older than `--older-than` hours
   (default 24). The scan is lock-free; each removal re-reads its record under the lock. A
   record still marked running is left to the reconcile.
-- `_alive(pid, starttime) -> bool` — the PID-reuse-guarded liveness predicate every other
+- `is_alive(pid, starttime) -> bool` — the PID-reuse-guarded liveness predicate every other
   method relies on.
-- `_reconcile(meta) -> dict` — bring one job's recorded status in line with reality; the single
+- `reconcile(meta) -> dict` — bring one job's recorded status in line with reality; the single
   code path that finalizes a no-longer-alive RUNNING job from its `.rc` sidecar.
 
 ## Invariants
 - Never send a signal to a PID this process did not itself launch and whose `/proc` starttime
-  it did not capture and verify (`_alive` fails closed when `starttime is None`).
+  it did not capture and verify (`is_alive` fails closed when `starttime is None`).
 - `cmd_start` returns to the caller immediately; nothing in the start path blocks on the
   launched job's completion.
 - Every blocking loop (`wait`, `logs --follow`) has a hard, finite ceiling — no code path
@@ -377,6 +385,14 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
 - `proc_lib.heavy_job_lock` (`specs/proc_lib/heavy_job_lock.spec.md`) — optional RAM-exclusivity
   check/claim invoked from `cmd_start` when `args.heavy` is set.
 - `proc_lib.cost` (`specs/proc_lib/cost.spec.md`) — the cost line and alert of a launch pass.
+- The engine is split into `proc_lib.procfs` (`specs/proc_lib/procfs.spec.md`),
+  `proc_lib.registry` (`specs/proc_lib/registry.spec.md`), `proc_lib.render`
+  (`specs/proc_lib/render.spec.md`), `proc_lib.spawn` (`specs/proc_lib/spawn.spec.md`) and
+  `proc_lib.commands` (`specs/proc_lib/commands.spec.md`), joined by `proc_lib.corelink`
+  (`specs/proc_lib/corelink.spec.md`); `proc_lib.core` holds the names a caller may replace
+  (`BASE`, `now`, `SCOPE_OK`, the kill timing, `with_lock`, `index_set`, `signal_session`,
+  `session_scan`, `gnu_time`). Each piece lists its public names in its own `__all__`, and a
+  test or another piece reaches a piece only through that list.
 
 - `cmd_start` with `args.at` — parse an ISO 8601 time that carries a zone (naive or malformed
   -> `EXIT_USAGE`), ensure the launcher works (`EXIT_LAUNCHER` otherwise), write a `scheduled`
@@ -410,6 +426,10 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
 - GIVEN a session member survives SIGTERM and SIGKILL WHEN `cmd_kill` finishes its drain THEN the
   status is not `killed`, the record's `kill_survivors` and stderr name the pids and the exit
   code is `EXIT_KILL_SURVIVORS` (`test_kill.py`).
+- GIVEN a session member whose pid now has another starttime than the scan recorded (reuse), or
+  that left the session, or is a zombie WHEN `signal_member` / `signal_session` run THEN it
+  is not signaled and not counted; with matching identity it is signaled, with and without
+  pidfd support (`test_safety.py`).
 - GIVEN `proc start` immediately followed by `proc kill` (before grandchildren fork) WHEN the
   kill runs THEN no descendant escapes (`test_kill.py`).
 - GIVEN a log whose lines carry times WHEN `cmd_logs --since TS` runs with `TS` between two of
@@ -441,7 +461,7 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
   due THEN only its record is opened, in one lock section (`test_live_index.py`).
 - GIVEN a running entry whose pid now belongs to another process WHEN `launch-due` runs THEN it
   is finalised as ended and no signal other than 0 is sent (`test_live_index.py`).
-- GIVEN a job going live or leaving live WHEN `_save` runs THEN the index is written before the
+- GIVEN a job going live or leaving live WHEN `save_record` runs THEN the index is written before the
   record in the first case and after it in the second (`test_live_index.py`).
 - GIVEN a missing, corrupt or other-version index WHEN any live read runs THEN it is rebuilt
   from the records (`test_live_index.py`).

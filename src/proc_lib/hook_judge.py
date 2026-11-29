@@ -23,45 +23,28 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from proc_lib.claude_hook import _is_assignment, _skip_substitution, _words
+from proc_lib.claude_hook import is_assignment, shell_words, skip_substitution
 
 __all__ = [
-    "DEFAULT_HOOK_TIMEOUT",
     "HOOK_MARK",
-    "Hook",
-    "MAX_PARALLEL_HOOKS",
-    "OPT_OUT_FILE",
-    "REGISTERED_TIMEOUT",
     "Status",
     "Verdict",
-    "combine",
     "default_config_dirs",
     "ensure",
-    "find_project_dir",
     "hook_command",
     "install",
     "judge",
-    "matching_hooks",
     "render",
-    "run_hook",
     "settings_path",
     "status",
     "uninstall",
 ]
 
-# The registered command contains this module name; install/uninstall/status find the
-# hook's entry by it.
 HOOK_MARK = "proc_lib.claude_hook"
-# Written beside the registry by `uninstall`: `ensure` leaves a seat the user switched off.
 OPT_OUT_FILE = ".no-claude-hook"
-# Claude Code's own default for a command hook is 600 s; the registered entry gets more so
-# this process answers before the harness would cut it.
 DEFAULT_HOOK_TIMEOUT = 600
 REGISTERED_TIMEOUT = 700
 MAX_PARALLEL_HOOKS = 4
-
-
-# --------------------------------------------------------------------------- project hooks
 
 
 @dataclass(frozen=True)
@@ -96,11 +79,10 @@ def _permission_pattern_matches(pattern: str, command: str) -> bool:
 
 
 def _condition_commands(command: str, depth: int = 0) -> tuple[list[str], bool, bool]:
-    """Permission candidates, expansions, and uncertain syntax; never execute shell input."""
     if depth > 32:
         return [], True, True
     command = command.replace("\\\n", "")
-    words = _words(command)
+    words = shell_words(command)
     candidates: list[str] = []
     segments: dict[int, list[str]] = {}
     expanded = uncertain = False
@@ -117,7 +99,7 @@ def _condition_commands(command: str, depth: int = 0) -> tuple[list[str], bool, 
                 quote = "" if quote else c
             elif quote != "'" and c in "$`":
                 expanded = True
-                end = _skip_substitution(raw, i)
+                end = skip_substitution(raw, i)
                 if c == "`" or raw[i : i + 2] == "$(":
                     body = raw[i + 1 : end - 1] if c == "`" else raw[i + 2 : end - 1]
                     nested, _, unknown = _condition_commands(body, depth + 1)
@@ -134,7 +116,7 @@ def _condition_commands(command: str, depth: int = 0) -> tuple[list[str], bool, 
         ):
             continue
         segment = segments.setdefault(word.segment, [])
-        if not segment and _is_assignment(raw):
+        if not segment and is_assignment(raw):
             continue
         if word.command and word.value in {
             "if",
@@ -161,11 +143,6 @@ def _condition_commands(command: str, depth: int = 0) -> tuple[list[str], bool, 
 
 
 def _condition_matches(condition: str | None, command: str) -> bool:
-    """Claude Code's documented Bash `if` permission rule, including uncertain-input rules.
-
-    https://code.claude.com/docs/en/hooks#bash-if-matching (Claude Code 2.1.319).
-    Only command-name patterns can exclude a hook when expansions are present.
-    """
     if not condition:
         return True
     match = re.fullmatch(r"([^()]+)(?:\((.*)\))?", condition, re.DOTALL)
@@ -192,7 +169,6 @@ def _condition_matches(condition: str | None, command: str) -> bool:
 
 
 def matching_hooks(paths: list[Path], tool_name: str, inner: str) -> list[Hook]:
-    """Matching account and project command hooks, each command once, excluding ourselves."""
     hooks: list[Hook] = []
     seen: set[str] = set()
     for path in paths:
@@ -231,8 +207,6 @@ def matching_hooks(paths: list[Path], tool_name: str, inner: str) -> list[Hook]:
 
 
 def find_project_dir(env: dict[str, str], cwd: str) -> str | None:
-    """`$CLAUDE_PROJECT_DIR`, else the nearest directory at or above `cwd` that holds a
-    `.claude/settings.json` or `.claude/settings.local.json`."""
     given = env.get("CLAUDE_PROJECT_DIR")
     if given:
         return given
@@ -246,8 +220,6 @@ def find_project_dir(env: dict[str, str], cwd: str) -> str | None:
     return None
 
 
-# --------------------------------------------------------------------------- verdicts
-
 DENY, ASK, ALLOW = "deny", "ask", "allow"
 _RANK = {DENY: 3, ASK: 2, ALLOW: 1}
 
@@ -257,7 +229,6 @@ class Verdict:
     decision: str | None = None
     reasons: list[str] = field(default_factory=list)
     context: list[str] = field(default_factory=list)
-    # (hook command, command it proposed) for each hook that answered with `updatedInput`.
     rewrites: list[tuple[str, str]] = field(default_factory=list)
 
     @property
@@ -266,7 +237,6 @@ class Verdict:
 
 
 def _hook_label(command: str) -> str:
-    """A short name for a hook command: its last script path, else its leading text."""
     scripts = re.findall(r"[^\s\"';&|]+\.(?:sh|py)\b", command)
     if scripts:
         return scripts[-1]
@@ -281,7 +251,6 @@ def _proposed_command(updated: object) -> str:
 
 
 def _read_verdict(returncode: int, out: str, err: str) -> Verdict:
-    """What one hook's exit code and output say, as Claude Code reads a PreToolUse hook."""
     if returncode == 2:
         return Verdict(DENY, [err.strip() or "the hook refused with exit status 2 and no message"])
     if returncode != 0:
@@ -329,8 +298,6 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 def run_hook(hook: Hook, payload: str, env: dict[str, str]) -> Verdict:
-    """Run one hook command with `payload` on stdin; a timeout, a crash or a hook that cannot
-    start is a refusal, never a pass."""
     cap = min(hook.timeout or DEFAULT_HOOK_TIMEOUT, DEFAULT_HOOK_TIMEOUT)
     try:
         proc = subprocess.Popen(
@@ -360,8 +327,6 @@ def run_hook(hook: Hook, payload: str, env: dict[str, str]) -> Verdict:
 
 
 def combine(verdicts: list[Verdict]) -> Verdict:
-    """The strictest decision, with the messages of every hook that gave it, and every
-    hook's context."""
     top = max((v.decision for v in verdicts if v.decision), key=lambda d: _RANK[d], default=None)
     result = Verdict(top)
     for v in verdicts:
@@ -441,9 +406,6 @@ def render(verdict: Verdict) -> tuple[int, str, str]:
     return 0, json.dumps({"hookSpecificOutput": special}), ""
 
 
-# --------------------------------------------------------------------------- settings editing
-
-
 @dataclass
 class Status:
     path: Path
@@ -466,7 +428,6 @@ def settings_path(config_dir: Path) -> Path:
 
 
 def _shared_source(config_dir: Path, env: Mapping[str, str]) -> Path | None:
-    """Use the generator's source only for seats it manages."""
     home = Path.home()
     source = Path(env.get("SEAT_SETTINGS_SOURCE", str(home / ".claude/settings.shared.json")))
     seats = env.get("SEAT_SETTINGS_SEATS", str(home / ".claude"))
@@ -478,7 +439,6 @@ def _shared_source(config_dir: Path, env: Mapping[str, str]) -> Path | None:
 
 
 def _sync_shared(env: Mapping[str, str]) -> None:
-    """Let the settings owner generate the seats; never edit its output directly."""
     script = Path.home() / ".claude/hooks/seat_settings_sync.py"
     try:
         subprocess.run(
@@ -494,7 +454,6 @@ def _sync_shared(env: Mapping[str, str]) -> None:
 
 
 def _hook_words(command: str) -> list[str]:
-    """Strip the seat settings wrapper, with or without an explicit bash launcher."""
     try:
         words = shlex.split(command)
     except ValueError:
@@ -630,8 +589,6 @@ def uninstall(config_dir: Path, base: Path | None = None) -> Status:
 
 
 def _interpreter_missing(entries: list[dict]) -> bool:
-    """True when no entry of ours names an interpreter that still exists (a tool environment
-    removed or rebuilt elsewhere): the hook would fail on every Bash call."""
     for entry in entries:
         try:
             first = _hook_words(str(entry.get("command", "")))[0]
@@ -674,6 +631,6 @@ def ensure(base: Path, env: dict[str, str] | None = None) -> str | None:
                 "proc: installed its Claude Code hook "
                 f"(shows project hooks the command behind `proc start`): {st.path}"
             )
-    except Exception:  # noqa: BLE001 - best effort by contract
+    except Exception:  # noqa: BLE001
         return None
     return None

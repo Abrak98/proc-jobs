@@ -22,10 +22,8 @@ __all__ = [
     "CRON_MARKER",
     "LauncherError",
     "RUN_TIMEOUT_SECONDS",
-    "SERVICE",
     "Status",
     "TIMER",
-    "TIMER_TEXT",
     "ensure",
     "install",
     "status",
@@ -44,7 +42,7 @@ class LauncherError(Exception):
 
 @dataclass(frozen=True)
 class Status:
-    backend: str | None  # "systemd" | "cron" | None
+    backend: str | None
     ok: bool
     detail: str
 
@@ -54,7 +52,6 @@ class Status:
 
 
 def _run(argv: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
-    """Run a helper command; a missing binary or a hang is a failed result, not a raise."""
     env = None
     if argv[:2] == ["systemctl", "--user"]:
         env = os.environ.copy()
@@ -88,10 +85,6 @@ def _launch_argv() -> list[str]:
 
 
 def _service_text(base: Path) -> str:
-    # Each job the pass starts goes into its own systemd scope (`systemd-run --scope`),
-    # so nothing of it stays in this unit's cgroup. KillMode=process is the fallback for
-    # a job that could not get a scope: the default would kill it the moment the
-    # oneshot pass ends. IOAccounting makes systemd keep the unit's disk read/write.
     return (
         "[Unit]\n"
         "Description=proc: start due scheduled jobs\n\n"
@@ -129,7 +122,6 @@ def _cron_line(base: Path) -> str:
 
 
 def _crontab() -> str | None:
-    """Current crontab text ('' when empty), None when crontab itself is unusable."""
     r = _run(["crontab", "-l"])
     if r.returncode == 0:
         return r.stdout
@@ -145,7 +137,6 @@ def _cron_daemon_running() -> bool:
 
 
 def _systemd_status() -> Status | None:
-    """Status of the systemd backend, or None when it is not installed."""
     if not (_unit_dir() / TIMER).exists():
         return None
     enabled = _run(["systemctl", "--user", "is-enabled", TIMER])
@@ -161,9 +152,6 @@ def _systemd_status() -> Status | None:
 
 
 def _upgrade_unit() -> bool:
-    """Add settings a newer version writes to the installed service unit in place, keeping
-    its ExecStart and PROC_HOME (they belong to whoever installed it; a throwaway
-    PROC_HOME or a dev checkout must not repoint the real timer). True when it changed."""
     path = _unit_dir() / SERVICE
     try:
         text = path.read_text()
@@ -190,7 +178,6 @@ def _cron_status() -> Status | None:
 
 
 def _cron_lines() -> list[str]:
-    """The marked crontab lines (a launcher fallback), empty when there are none."""
     return [ln for ln in (_crontab() or "").splitlines() if CRON_MARKER in ln]
 
 
@@ -199,7 +186,7 @@ def status() -> Status:
     are a fault: `launch-due` would run twice a minute."""
     sd = _systemd_status()
     if sd is not None:
-        lines = _cron_lines() if sd.ok else []  # a dead timer plus a cron line is no duplicate
+        lines = _cron_lines() if sd.ok else []
         if lines:
             return Status(
                 "systemd+cron",
@@ -244,8 +231,6 @@ def _install_systemd(base: Path) -> None:
 
 
 def _remove_cron_lines() -> None:
-    """Drop the marked crontab line(s): the timer is the launcher, a second one doubles
-    every pass."""
     text = _crontab()
     if not text or CRON_MARKER not in text:
         return

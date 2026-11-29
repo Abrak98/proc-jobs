@@ -32,15 +32,12 @@ from pathlib import Path
 __all__ = [
     "ALERT_CONFIG",
     "ALERT_ENV",
-    "KEEP_DAYS",
     "LAUNCH_DUE_BOUNDS",
-    "MB",
     "Probe",
-    "TOOL",
     "alert_command",
     "append_line",
     "finish_launch_due",
-    "over_bounds",
+    "is_default_home",
     "raise_alert",
 ]
 
@@ -49,8 +46,6 @@ KEEP_DAYS = 14
 ALERT_ENV = "PROC_COST_ALERT_CMD"
 ALERT_CONFIG = "cost_alert_cmd"
 
-# Bounds of a launch-due pass that started nothing (the steady state: it only reads
-# the index). A pass that started or failed a job does real work and is only recorded.
 LAUNCH_DUE_BOUNDS = {
     "wall_s": 0.5,
     "cpu_s": 0.3,
@@ -98,7 +93,6 @@ class Probe:
 
 
 def over_bounds(stats: dict, bounds: dict) -> list[str]:
-    """Names of the figures in `stats` above their bound."""
     return [k for k, limit in bounds.items() if stats.get(k, 0) > limit]
 
 
@@ -113,8 +107,6 @@ def _rmtree(d: Path) -> None:
 
 
 def _prune(base: Path, today: datetime) -> None:
-    """Delete this tool's cost files and alert stamps older than KEEP_DAYS. Run when a
-    new day's file is opened, so no job is needed to sweep."""
     oldest = _day(today - timedelta(days=KEEP_DAYS))
     for f in (base / "cost").glob("*.jsonl"):
         if f.stem < oldest:
@@ -146,7 +138,7 @@ def _default_home() -> Path:
     return Path(os.path.expanduser("~/.local/state/proc"))
 
 
-def _is_default_home(base: Path) -> bool:
+def is_default_home(base: Path) -> bool:
     try:
         return base.resolve() == _default_home().resolve()
     except OSError:
@@ -159,7 +151,7 @@ def alert_command(base: Path | None = None) -> list[str] | None:
     The user's configuration (environment variable, ``~/.config/proc``) is for the
     default registry only; every other home reads ``<base>/cost_alert_cmd`` alone.
     `base` None means the default registry."""
-    if base is None or _is_default_home(base):
+    if base is None or is_default_home(base):
         text = os.environ.get(ALERT_ENV, "").strip()
         cfg_file = Path(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"))
         cfg_file = cfg_file / "proc" / ALERT_CONFIG
@@ -213,7 +205,6 @@ def raise_alert(
             env=os.environ | {"COST_ALERT_KEY": key, "COST_ALERT_JSON": payload},
         )
     except (OSError, ValueError):
-        # the command could not start: free the day's stamp so a fixed command still posts
         with contextlib.suppress(OSError):
             (stamp_dir / f"{TOOL}.{path}").unlink()
         return False
