@@ -69,7 +69,7 @@ def test_list_json_carries_what_a_live_listing_shows():
     assert render.list_json(meta) == {
         "name": "j",
         "status": "running",
-        "alive": True,
+        "alive": None,
         "exit_code": None,
         "pid": 42,
         "pid_starttime": 7,

@@ -8,6 +8,7 @@ import sys
 from datetime import UTC, datetime
 
 from proc_lib.corelink import core
+from proc_lib.procfs import job_alive
 from proc_lib.registry import (
     EXITED,
     KILLED,
@@ -18,6 +19,7 @@ from proc_lib.registry import (
     TERMINAL,
     TIMEOUT,
     iso_utc,
+    session_unsettled,
 )
 
 __all__ = [
@@ -28,9 +30,11 @@ __all__ = [
     "iso_short",
     "job_succeeded",
     "list_json",
+    "peak_text",
     "status_json",
     "status_lines",
     "verdict_line",
+    "worker_cell",
 ]
 
 
@@ -73,6 +77,8 @@ def verdict_line(meta: dict) -> str:
     status = meta.get("status", "?")
     if status == SCHEDULED:
         return f"{name}: scheduled for {iso_short(meta['scheduled_ts'])} ({_until(meta)})"
+    if status in TERMINAL and session_unsettled(meta):
+        return f"{name}: recorded {status}; session unverified"
     if status == KILLED and meta.get("start_ts") is None:
         return f"{name}: cancelled before start"
     secs = _elapsed_seconds(meta)
@@ -100,27 +106,40 @@ def _until(meta: dict) -> str:
 
 
 def job_succeeded(meta: dict) -> bool:
-    return meta.get("status") == EXITED and meta.get("exit_code") == 0
+    return (
+        meta.get("status") == EXITED and meta.get("exit_code") == 0 and not session_unsettled(meta)
+    )
 
 
-def status_json(meta: dict) -> dict:
+def status_json(meta: dict, worker_view: dict | None = None) -> dict:
     head = {
         "name": meta.get("name"),
         "status": meta.get("status"),
-        "alive": meta.get("status") == RUNNING,
+        "alive": job_alive(meta) if session_unsettled(meta) else False,
         "exit_code": meta.get("exit_code"),
         "pid": meta.get("pid"),
         "elapsed_s": _elapsed_seconds(meta),
         "log_path": meta.get("log_path"),
     }
-    return head | {k: v for k, v in meta.items() if k not in head}
+    out = head | {
+        k: v
+        for k, v in meta.items()
+        if k not in head and k not in ("launch_id", "launch_guard", "session_ended")
+    }
+    if worker_view is not None:
+        out["worker"] = worker_view
+    return out
 
 
-def list_json(meta: dict) -> dict:
+def peak_text(kb: int | None) -> str:
+    return "-" if kb is None else f"{kb / 1024:.0f} MB"
+
+
+def list_json(meta: dict, peak_kb: int | None = None, worker_view: dict | None = None) -> dict:
     row = {
         "name": meta.get("name"),
         "status": meta.get("status"),
-        "alive": meta.get("status") == RUNNING,
+        "alive": job_alive(meta) if session_unsettled(meta) else False,
         "exit_code": meta.get("exit_code"),
         "pid": meta.get("pid"),
         "pid_starttime": meta.get("pid_starttime"),
@@ -130,10 +149,75 @@ def list_json(meta: dict) -> dict:
     }
     if meta.get("status") == SCHEDULED:
         row["scheduled_ts"] = meta.get("scheduled_ts")
+    if peak_kb is not None:
+        row["peak_rss_kb"] = peak_kb
+    if worker_view is not None:
+        row["worker"] = worker_view
     return row
 
 
-def status_lines(meta: dict) -> list[str]:
+def _age_text(ts) -> str:
+    if not isinstance(ts, (int, float)):
+        return "-"
+    return f"{max(0, int(core.now() - ts))}s ago"
+
+
+def _dash(value) -> str:
+    return "-" if value is None else str(value)
+
+
+def _cost_text(view: dict) -> str:
+    cost = view.get("cost_usd")
+    return f"${cost:.2f}" if isinstance(cost, (int, float)) else "not reported by the harness"
+
+
+def _worker_lines(view: dict) -> list[str]:
+    effort = view.get("effort") or "-"
+    total = view.get("tool_calls_total") or 0
+    calls = sorted((view.get("tool_calls") or {}).items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+    tool_text = ", ".join(f"{name} {n}" for name, n in calls)
+    context = view.get("context_tokens")
+    context_text = "-" if context is None else str(context)
+    if view.get("diff_error"):
+        diff_text = f"  diff: - ({view['diff_error']})"
+    else:
+        diff_text = (
+            f"  diff: {_dash(view.get('files_changed'))} files "
+            f"+{_dash(view.get('lines_added'))} -{_dash(view.get('lines_removed'))}"
+        )
+    state_age = view.get("heartbeat_age_s")
+    state_age_text = "-" if state_age is None else str(state_age)
+    action = view.get("last_action") or "-"
+    return [
+        f"  worker: {view.get('harness')} {view.get('model')} "
+        f"effort={effort} binary={view.get('binary')}",
+        f"  worktree: {view.get('worktree')} (diff base {str(view.get('base') or '')[:12]})",
+        f"  state: {view.get('state')}, last output {state_age_text}s ago",
+        f"  last action: {action} ({_age_text(view.get('last_action_ts'))})",
+        f"  context: {context_text} tokens; tool calls {total}"
+        + (f" ({tool_text})" if tool_text else ""),
+        diff_text,
+        f"  cost: {_cost_text(view)}",
+    ]
+
+
+def worker_cell(view: dict | None) -> str:
+    if view is None:
+        return "-"
+    context = view.get("context_tokens")
+    context_text = f"{round(context / 1000)}k" if isinstance(context, int) else "-"
+    added = _dash(view.get("lines_added"))
+    removed = _dash(view.get("lines_removed"))
+    files = _dash(view.get("files_changed"))
+    cost = view.get("cost_usd")
+    cost_text = f"${cost:.2f}" if isinstance(cost, (int, float)) else "-"
+    return (
+        f"{view.get('harness')}/{view.get('model')} {view.get('state')} ctx {context_text} "
+        f"tools {view.get('tool_calls_total') or 0} +{added}/-{removed} {files}f {cost_text}"
+    )
+
+
+def status_lines(meta: dict, worker_view: dict | None = None) -> list[str]:
     lines = [verdict_line(meta), f"  log: {meta.get('log_path')}"]
     lines.append(f"  cmd: {shlex.join(meta.get('cmd') or [])}")
     lines.append(f"  cwd: {meta.get('cwd')}")
@@ -155,6 +239,8 @@ def status_lines(meta: dict) -> list[str]:
     lines.append(f"  status: {meta.get('status')}  exit_code: {meta.get('exit_code')}")
     if meta.get("cost"):
         lines.append("  cost: " + cost_text(meta["cost"]))
+    if worker_view is not None:
+        lines.extend(_worker_lines(worker_view))
     return lines
 
 

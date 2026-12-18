@@ -20,7 +20,7 @@ of the private repository, against a branch that mirrors the public main branch.
 2. It stages the candidate in a clone of the public repository that it keeps itself
    (`scripts/export_public.sh --stage`): one commit on top of the public tip, on a local branch,
    without pushing. The commit holds the private tree minus the paths listed in
-   `.transfer-private` (the transfer's own tooling and that list, which never go public).
+   `.transfer-private` (the transfer's own tooling, that list and the frozen origin drafts, which never go public).
 3. It audits the staged diff against the public tip: `gitleaks`, the deny-list scan and a model
    reading of the diff for personal traces the list does not know (names, employer terms, private
    paths, ticket numbers). Every finding has a file and a line.

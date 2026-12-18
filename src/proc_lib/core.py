@@ -20,6 +20,7 @@ The engine is split by responsibility; each piece owns its names and lists them 
   render     status/list text and JSON, durations, the error line
   spawn      wrapper script, start of a detached job, schedule sidecars, env masking
   commands   the ``cmd_*`` subcommand implementations
+  worker     model-worker jobs: start checks, stream counters, live view
 
 This module holds what a caller may replace: ``BASE``, ``now``, ``SCOPE_OK``,
 ``KILL_GRACE_SECONDS``, ``KILL_DRAIN_POLLS``, and the functions ``with_lock``, ``index_set``,

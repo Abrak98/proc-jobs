@@ -13,9 +13,10 @@ State dir: `$PROC_HOME` (default `~/.local/state/proc/`). All timestamps UTC.
 | `5` | `wait`: the job ended other than `exited` with rc 0 (non-zero or unknown rc, `killed`, `timeout`) |
 | `6` | no launcher backend can fire scheduled jobs (`start --at`, `reschedule`, `launcher`) |
 | `7` | `hook status` / `hook install`: the Claude Code hook is not registered in a config dir |
-| `8` | `kill` / `rm --force`: a member of the job's session is still alive after SIGKILL; the job is not recorded `killed` and the record's `kill_survivors` names the pids |
+| `9` | `start` (and the launcher, which defers instead): the memory available now is below what the job is expected to need and `--start-anyway` was not given |
+| `8` | `kill` / `rm --force`: a member survived SIGKILL, session ownership or safe signaling could not be verified, or the record changed during the operation; the job is not marked `killed` by the refused operation |
 
-## `proc start --name N [--at TIME] [--timeout S] [--cwd D] [--env KEY=VAL]... [--heavy [--force-concurrent]] -- CMD...`
+## `proc start --name N [--at TIME] [--timeout S] [--cwd D] [--env KEY=VAL]... [--heavy [--force-concurrent]] [--need-mb MB] [--start-anyway] [--worker claude|codex --model M [--effort E]] -- CMD...`
 
 Launch `CMD` detached under name `N`; print the pid and log path, return
 immediately. Everything after `--` is the command and its args.
@@ -49,6 +50,31 @@ immediately. Everything after `--` is the command and its args.
   as `***` — the job itself receives the real value.
 - `--heavy` — register as a RAM-heavy job; refuses to start (exit 2) while
   another heavy job is running. `--force-concurrent` bypasses that check.
+- `--need-mb MB` — the memory the job needs. Before spawning, `start` compares the expected need
+  with `MemAvailable` (`/proc/meminfo`); when the need is larger it prints one line naming both
+  numbers, starts nothing and exits 9. Without `--need-mb` the expected need is the largest
+  peak RSS of the job's last 5 runs under the same name (kept in `$PROC_HOME/peaks/`); a name
+  with no recorded run and no `--need-mb` is not checked. `MB` must be positive (exit 2).
+  For `--at` the check runs when the launcher starts the job: one that does not fit stays
+  `scheduled` and is tried again on the next pass.
+- `--start-anyway` — start although the memory available is below the expected need.
+- `--worker claude|codex` — run `CMD` as a model worker: the harness's stdout is read as its
+  JSON stream (Claude Code `--output-format stream-json --verbose`, or Codex `exec --json`,
+  which also covers a DeepSeek harness speaking that dialect). Requires `--model` and a
+  `--cwd` inside a linked `git worktree` (`git worktree add`), never a main checkout. The
+  start is refused with exit 2 and one line naming the problem when the harness is unknown,
+  `--model` is missing, the stream flags are absent, `--model` disagrees with the argv's
+  `--model`, an argv element carries the value of a secret environment variable (or a
+  token-shaped string; the value is never printed), the cwd is not in a linked worktree, or
+  the stream flags are combined with `--at` (a worker is never scheduled). On success the
+  record carries a `worker` block (`harness`, `binary`, `model`, `effort`, `worktree`,
+  `base`; no secret or derivative of one is stored) and `start` prints one extra line,
+  `worker: <harness> <model> in <worktree>`.
+  `--worker`, `--model` and `--effort` belong together: `--model` or `--effort` without
+  `--worker` is exit 2.
+- `--model M` — with `--worker`: the model the harness runs; it must match any `--model` in
+  the argv.
+- `--effort E` — with `--worker`: the reasoning effort the harness runs, recorded as given.
 
 ## `proc reschedule N --at TIME`
 
@@ -93,14 +119,21 @@ JSON on stdin and answers as a PreToolUse hook (exit 2 with the refusing hook's 
 
 ## `proc list` / `proc ls [--running] [--scheduled] [--session ID] [--all] [--exited --since HOURS] [--json [--full]]`
 
-Aligned table `NAME PID STATUS ELAPSED TIMEOUT START CMD`; running jobs first, then
-scheduled jobs by start time (`START` holds the scheduled time, `-` otherwise).
+Aligned table `NAME PID STATUS ELAPSED PEAK TIMEOUT START WORKER CMD`; running jobs first, then
+scheduled jobs by start time (`START` holds the scheduled time, `-` otherwise). `PEAK` is the
+peak resident memory so far of a running job's live processes (the sum of their `VmHWM`), the
+recorded peak RSS of a finished one, `-` when unknown; with `--json` it is `peak_rss_kb`
+(present only when known). `WORKER` is `-` for a plain job and, for a `--worker` job,
+`harness/model state ctx <n>k tools <n> +added/-removed <n>f $cost` (a field the harness or the
+worktree cannot supply prints `-`).
 Prints `no jobs` when nothing matches. `--json` prints a JSON array (same order) of the
-objects `status --json` prints, filtered the same way; `[]` when empty.
+objects `status --json` prints, filtered the same way; `[]` when empty. A worker job's row
+carries a `worker` object with every field of the `status --json` one below; a plain job's row
+has no `worker` key.
 
 Without a flag it lists the live jobs (running and scheduled), read from a small index that
 every state change keeps current, so it never opens a finished job's record and costs the same
-at any registry size. A job still marked running whose process has gone is finalised as it is
+at any registry size. A job still marked running whose process tree (its top process and every other member of its session) has gone is finalised as it is
 listed (and, being finished, is not shown).
 
 - `--running` / `--scheduled` — only that state (both: the union).
@@ -110,15 +143,17 @@ listed (and, being finished, is not shown).
   reads every record, so it is slow on a large registry.
 - `--json --full` — the whole record of each listed job (command, cwd, env, log path; the
   shape of `status --json`) instead of the light objects; reads each listed job's record.
-- `--exited --since HOURS` — the jobs that ended in the last `HOURS` hours (a positive number),
+- `--exited --since HOURS` — the jobs with a confirmed end in the last `HOURS` hours (a positive number),
   read from the live folder and the history day folders that window covers; not combinable with the other
   filters. With `--json` the same light objects as above.
 
-A finished job's record, log, `.rc` and `.rss` stay in `$PROC_HOME` when it ends. The first
+A finished job's record, log, `.rc`, `.rss` and (for a worker) `.worker` stay in `$PROC_HOME`
+when it ends. The first
 `proc` call of a UTC day moves the jobs that ended before the previous UTC day began into
 `$PROC_HOME/history/<YYYY-MM-DD>/` (UTC day of the end), so a finished job keeps its path for at
 least 24 h; its `log_path` says where it is. `status`, `logs`, `wait`, `rm` and `list --all`
 find it in either place. That same call deletes whole day folders older than 14 days
+only if all of their records are settled and have no pending runs
 (`PROC_HISTORY_DAYS`, else `history_days` in `~/.config/proc`, or `$PROC_HOME/history_days` for
 a home other than the default).
 
@@ -136,10 +171,12 @@ flat before history folders existed. Safe to rerun.
 ## `proc reindex`
 
 Rebuild the live index and the per-session lists from every record (one full scan). The index
-is kept by every state change and rebuilt automatically when missing; run this after records
+is kept by every state change and rebuilt automatically when missing or out of date. Running
+entries carry a digest checked against the full record before applying liveness observations.
+Run this after records
 were edited or deleted by hand, or once after upgrading from a version without the index.
 
-## `proc status N [--json]`
+## `proc status N [--json] [--confirm-legacy-end]`
 
 Job `N`, reconciled. Exit 4 if unknown. The first line is always the verdict:
 
@@ -158,9 +195,54 @@ followed by indented detail lines — `log:` (always line 2), `cmd:`, `cwd:`,
 wrapper recorded them; "peak RSS not recorded (<why>)" when GNU time was unavailable); `next run:` while a running job has asked to run again, and
 `overdue:` when a scheduled job is more than 3 minutes late (the launcher is not firing).
 
+A running record is left unchanged when the current process view cannot verify the job.
+This includes a different PID namespace or boot, a legacy record without launch
+identity, or a session whose original leader exited and whose members no longer hold
+their inherited launch guard. JSON reports `"alive": null` in that case, without live
+process metrics. A previously closed record is restored only when its original
+session is positively identified, even if its wrapper recorded an exit code. The
+registry records a confirmed end separately so that an unverified closure cannot
+finish a wait or authorize removal or archiving, including for legacy records with
+a PID and a stored exit code.
+
+Use `--confirm-legacy-end` only on the original host of a local registry. This
+explicit upgrade check requires a pre-guard flat record with the local PID
+namespace, no pending start, a matching wrapper sidecar written since launch,
+an absent leader PID and a stable empty session in a visible process table.
+It settles the record under lock without signaling or deleting anything.
+A failed check exits 2. Ordinary status never performs this migration.
+
+A `--worker` job additionally prints these lines after the job's own details, computed on
+read (proc keeps no daemon) from the harness's JSON stream, the worktree's git diff and the
+session's CPU:
+
+```
+  worker: claude opus effort=high binary=claude
+  worktree: /path/to/wt (diff base 0123456789ab)
+  state: active, last output 3s ago
+  last action: Edit: app.py (2s ago)
+  context: 41234 tokens; tool calls 17 (Bash 8, Read 5, Edit 4)
+  diff: 3 files +42 -7
+  cost: $0.42
+```
+
+`state` is `active` (output younger than 120 s), `busy` (older output but the session's CPU
+still grew since the previous read), `quiet` (older output, no CPU growth, younger than 600 s),
+`stalled` (no output and no CPU growth for 600 s or more), or `ended` (the job reached a
+terminal status; the view is then frozen in `<name>.worker`). `context` is null for a Codex
+stream (it reports turn totals, not a context size); `cost` is what the harness reported and
+`not reported by the harness` when it reported none; `diff` is `- (<reason>)` when the
+worktree's git diff could not be read.
+
 `--json` prints the metadata object with `name`, `status`, `alive`,
 `exit_code`, `pid`, `elapsed_s`, `log_path` first, then every other stored
-field. `alive` is `true` iff the job is `running` after reconcile.
+field. `alive` is `true` iff the job is `running` after reconcile. A worker job's `worker` key
+is the computed view (the stored `worker` block is replaced by it): `harness`, `binary`,
+`model`, `effort`, `worktree`, `base`, `state`, `heartbeat_ts`, `heartbeat_age_s`,
+`last_action`, `last_action_ts`, `session_id`, `context_tokens`, `tokens_in`, `tokens_out`,
+`turns`, `tool_calls` (object, tool name to count), `tool_calls_total`, `files_changed`,
+`lines_added`, `lines_removed`, `diff_ts`, `diff_error`, `cost_usd`, `result`,
+`unparsed_lines`, `behind_bytes`.
 
 Registry fields (a scheduled entry also has `scheduled_ts`, `scheduled_iso`, `heavy`,
 `force_concurrent`; a started one `scheduled_for`, `launch_error` on a failed start,
@@ -194,26 +276,33 @@ Print job `N`'s combined stdout+stderr log.
 
 Block until job `N` is terminal (a `scheduled` job: through its start to its end), then print its verdict line (same format as
 `status`). Polls every 0.5 s without taking the registry lock while the job is simply running. Default cap 3600s; `--timeout S` overrides. Exit 0 if the job exited
-with rc 0, 5 if it ended any other way, 3 if still running when the cap hits
+with rc 0, 5 if it ended any other way, 3 if completion is not confirmed when the cap hits
 (the verdict line then ends with `(wait timed out)`), 4 if unknown.
 
 ## `proc kill N [--force]`
 
-Cancel a `scheduled` job (status `killed`, nothing signaled) or terminate job `N`; killing
-a running job also drops its next run. SIGTERM the whole session, wait a 10s grace, then SIGKILL
-whatever remains; `--force` sends SIGKILL immediately. Each member is re-checked (starttime
-and session) right before it is signaled, through a pidfd where the kernel has one, so a pid
-reused after the scan is never hit. A descendant that left the session with `setsid()` is not
-reached. If a member is still alive after SIGKILL the job keeps its status, `kill_survivors`
-names the pids and the exit is 8. Registry-only and
-PID-reuse-guarded — if the recorded process is gone/reused, the job is
-reconciled to terminal and nothing is signaled. A cleanly-exited-but-stale job
-is reported as `already exited` with its real exit code.
+Cancel a directly targeted `scheduled` job (status `killed`, nothing signaled) or
+terminate job `N`. SIGTERM verified members, wait up to 10 seconds, then SIGKILL
+remaining verified members; `--force` sends SIGKILL immediately. Every member is
+rechecked after opening a pidfd; a recycled PID cannot receive the signal. Descendants
+that leave the session with `setsid()` are not reached.
+
+A stop recorded by `kill` as `killed` cancels the running job's pending next run.
+If another command records a verified end of the same launch during the stop,
+`kill` succeeds without changing that result or any pending start. A successor
+already promoted during the stop is left scheduled and the stale stop returns 8.
+When ownership or safe signaling cannot be verified, exit 8 leaves the pending run in place.
+If verified members survive SIGKILL, exit 8 names them in `kill_survivors`.
 
 ## `proc rm N [--force]`
 
-Delete job `N`'s metadata, log, and rc sidecar. Refuses a `running` job; with
+Delete job `N`'s metadata, log, rc sidecar and (for a worker) `.worker` sidecar. Refuses a
+`running` job; with
 `--force` it kills the job first, then removes it. Exit 4 if unknown.
+
+A record that cannot be read (a 0-byte `<name>.json` or `<name>.schedenv` left by an unclean
+stop) is removed as well, with exit 0: its path is reported once on stderr, and nothing is
+signaled because nothing is known about a process.
 
 ## `proc clean [--older-than HOURS]`
 

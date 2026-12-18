@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -46,6 +47,7 @@ def seed(name, end_ts, status="exited", *, home=None, log="line\n", live=False):
         "start_ts": end_ts - 5,
         "end_ts": end_ts,
         "status": status,
+        "session_ended": True,
         "exit_code": 0,
         "log_path": str(folder / f"{name}.log"),
         "rc_path": str(folder / f"{name}.rc"),
@@ -152,6 +154,16 @@ def test_the_first_call_of_a_new_day_deletes_whole_folders_past_the_bound(clock)
     assert (hist() / registry.HISTORY_STAMP).read_text() == registry.utc_day(T0)
 
 
+def test_old_history_day_with_an_unverified_session_is_preserved(clock):
+    meta = seed("uncertain", T0 - 15 * DAY)
+    meta.pop("session_ended")
+    day = hist() / registry.utc_day(meta["end_ts"])
+    (day / "uncertain.json").write_text(json.dumps(meta))
+    registry.housekeeping()
+    assert registry.load_record("uncertain") == meta
+    assert (day / "uncertain.log").exists()
+
+
 def test_the_stamp_makes_the_second_call_of_a_day_do_nothing_and_a_new_day_sweeps_again(clock):
     seed("today", T0)
     registry.housekeeping()
@@ -249,12 +261,73 @@ def test_exited_since_skips_by_file_age_and_by_end_time(clock, capsys):
     assert [r["name"] for r in listed(capsys, "--exited", "--since", "1")] == ["in"]
 
 
+@pytest.mark.parametrize("day_exists", [False, True])
+@pytest.mark.parametrize("move_before_stat", [False, True])
+def test_exited_since_keeps_a_record_archived_during_the_live_scan(
+    clock, capsys, monkeypatch, day_exists, move_before_stat
+):
+    recent = seed("recent", T0 - 1800, live=True)
+    if day_exists:
+        (hist() / registry.utc_day(recent["end_ts"])).mkdir(parents=True)
+    scandir = os.scandir
+
+    class EntryBeingArchived:
+        name = "recent.json"
+        path = str(registry.meta_path("recent"))
+
+        def stat(self):
+            if move_before_stat:
+                assert registry.with_lock(lambda: registry.archive_record(recent))
+                raise FileNotFoundError(self.name)
+            stat = os.stat(self.path)
+            assert registry.with_lock(lambda: registry.archive_record(recent))
+            return stat
+
+    @contextmanager
+    def scan(folder):
+        with scandir(folder) as entries:
+            yield (
+                EntryBeingArchived()
+                if folder == core.BASE and entry.name == "recent.json"
+                else entry
+                for entry in entries
+            )
+
+    monkeypatch.setattr(os, "scandir", scan)
+    assert commands.cmd_list(ns(json=True, exited=True, since=1)) == 0
+    output = capsys.readouterr()
+    assert [r["name"] for r in json.loads(output.out)] == ["recent"]
+    assert not registry.meta_path("recent").exists()
+    assert output.err == ""
+
+
+@pytest.mark.parametrize("payload", [b"{", b"\xff", b"[1]"], ids=["syntax", "encoding", "shape"])
+def test_exited_since_reports_each_unreadable_record_once(clock, capsys, payload):
+    seed("recent", T0 - 1800)
+    registry.live_index()
+    paths = [
+        registry.meta_path("broken-live"),
+        hist() / registry.utc_day(T0 - 1800) / "broken.json",
+    ]
+    for path in paths:
+        path.write_bytes(payload)
+        os.utime(path, (T0 - 60, T0 - 60))
+
+    assert commands.cmd_list(ns(json=True, exited=True, since=1)) == 0
+    output = capsys.readouterr()
+    assert [row["name"] for row in json.loads(output.out)] == ["recent"]
+    lines = output.err.splitlines()
+    assert len(lines) == len(paths)
+    assert all(any(str(path) in line and "unreadable" in line for line in lines) for path in paths)
+
+    assert commands.cmd_list(ns(json=True, exited=True, since=1)) == 0
+    assert capsys.readouterr().err == ""
+
+
 def test_exited_since_includes_a_job_that_has_just_died_unreconciled(capsys):
     start("fresh", "bash", "-c", "exit 3")
     deadline = time.monotonic() + 10
-    while procfs.is_alive(
-        registry.load_record("fresh")["pid"], registry.load_record("fresh")["pid_starttime"]
-    ):
+    while procfs.job_alive(registry.load_record("fresh")) is not False:
         assert time.monotonic() < deadline
     rows = listed(capsys, "--exited", "--since", "1")
     assert [(r["name"], r["exit_code"]) for r in rows] == [("fresh", 3)]

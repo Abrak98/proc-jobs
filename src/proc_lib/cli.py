@@ -67,6 +67,36 @@ def build_parser():
         help="bypass the heavy-job lock check (use only with explicit operator approval)",
     )
     sp.add_argument(
+        "--need-mb",
+        type=int,
+        default=None,
+        metavar="MB",
+        help="memory the job needs, in MB; the start is refused when MemAvailable is below "
+        "it (default: the peak of the job's last runs of the same name, when recorded)",
+    )
+    sp.add_argument(
+        "--start-anyway",
+        action="store_true",
+        help="start although the memory available now is below what the job needs",
+    )
+    sp.add_argument(
+        "--worker",
+        choices=("claude", "codex"),
+        default=None,
+        help="run CMD as a model worker whose stdout is that harness's JSON stream; requires "
+        "--model and a --cwd inside a linked git worktree",
+    )
+    sp.add_argument(
+        "--model",
+        default=None,
+        help="with --worker: the model the harness runs",
+    )
+    sp.add_argument(
+        "--effort",
+        default=None,
+        help="with --worker: the reasoning effort the harness runs",
+    )
+    sp.add_argument(
         "cmd",
         nargs=argparse.REMAINDER,
         help="-- CMD [ARGS...] (the command to run)",
@@ -140,7 +170,8 @@ def build_parser():
         "--json",
         action="store_true",
         help="print a JSON array of per-job objects: name, status, alive, exit_code, pid, "
-        "pid_starttime, owner, start_ts, elapsed_s (scheduled_ts for a scheduled job)",
+        "pid_starttime, owner, start_ts, elapsed_s, peak_rss_kb when known (scheduled_ts "
+        "for a scheduled job)",
     )
     lp.add_argument(
         "--full",
@@ -170,6 +201,11 @@ def build_parser():
         "--json",
         action="store_true",
         help="print metadata JSON with status/alive/exit_code first",
+    )
+    stp.add_argument(
+        "--confirm-legacy-end",
+        action="store_true",
+        help="on the original host, verify and settle one empty pre-guard session",
     )
     stp.set_defaults(func=commands.cmd_status)
 

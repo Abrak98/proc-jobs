@@ -24,9 +24,10 @@ is nothing to unwrap.
   is judged as `cd x && make`: the chain, the `cd` and any redirections stay, so a check that
   reads the working directory or the whole line sees what will run.
 - **Option tables, not guessing.** Where `--` ends `proc start`'s own words is decided with
-  the option tables of `proc start` (`START_VALUE_OPTIONS`, `START_FLAG_OPTIONS`); a test
-  compares them with the real parser, so a new option fails a test instead of mis-reading a
-  call. The command scanner is shell-aware (quotes, comments, heredoc bodies, chain
+  the option tables of `proc start` (`START_VALUE_OPTIONS`, `START_FLAG_OPTIONS`); the value
+  table carries every valued option, including the worker options `--worker`, `--model` and
+  `--effort`. A test compares both tables with the real parser, so a new option fails a test
+  instead of mis-reading a call. The command scanner is shell-aware (quotes, comments, heredoc bodies, chain
   operators): `proc start` inside a quoted string, a commit message or a heredoc is not a
   call.
 - **Fail closed.** A hook that times out, crashes, exits with a code other than 0 or 2, cannot

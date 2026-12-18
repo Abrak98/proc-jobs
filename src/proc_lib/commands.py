@@ -14,15 +14,17 @@ import signal
 import sys
 import time
 import types
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
 from proc_lib import cost
 from proc_lib.corelink import core
+from proc_lib.memory_check import MemoryCheckError, shortfall
 from proc_lib.procfs import (
-    is_alive,
-    session_alive,
-    session_members,
+    job_alive,
+    job_members,
+    session_peak_kb,
 )
 from proc_lib.registry import (
     ENV_JOB_NAME,
@@ -30,6 +32,7 @@ from proc_lib.registry import (
     EXIT_JOB_FAILED,
     EXIT_KILL_SURVIVORS,
     EXIT_LAUNCHER,
+    EXIT_NO_MEMORY,
     EXIT_NOTFOUND,
     EXIT_USAGE,
     EXIT_WAIT_TIMEOUT,
@@ -43,12 +46,12 @@ from proc_lib.registry import (
     TERMINAL,
     all_metas,
     archive_record,
+    confirm_legacy_end,
     current_record,
     ensure_base,
     history_day_folders,
     history_record,
     history_root,
-    index_locked,
     iso_utc,
     live_entry,
     live_index,
@@ -57,17 +60,17 @@ from proc_lib.registry import (
     meta_path,
     rc_path,
     read_json,
-    read_rc,
     read_rc_file,
+    read_record,
     rebuild_index,
     reconcile,
-    reconcile_and_save,
     save_record,
     schedenv_path,
     session_add,
     session_names,
+    session_unsettled,
+    settle_record,
     utc_day,
-    write_index,
 )
 from proc_lib.render import (
     cmd_str,
@@ -76,9 +79,11 @@ from proc_lib.render import (
     iso_short,
     job_succeeded,
     list_json,
+    peak_text,
     status_json,
     status_lines,
     verdict_line,
+    worker_cell,
 )
 from proc_lib.spawn import (
     LaunchError,
@@ -181,6 +186,14 @@ def _note_session(meta: dict) -> None:
         session_add(session, meta["name"])
 
 
+def _inside_job(meta: dict) -> bool:
+    return (
+        os.environ.get(ENV_JOB_NAME) == meta["name"]
+        and os.getsid(0) == meta.get("pid")
+        and job_alive(meta) is True
+    )
+
+
 def cmd_start(args) -> int:
     name = args.name
     cmd = args.cmd
@@ -205,6 +218,16 @@ def cmd_start(args) -> int:
         error_line(str(e))
         return EXIT_USAGE
 
+    worker = getattr(args, "worker", None)
+    model = getattr(args, "model", None)
+    effort = getattr(args, "effort", None)
+    if (model or effort) and not worker:
+        error_line("--model/--effort belong to --worker")
+        return EXIT_USAGE
+    if worker and getattr(args, "at", None) is not None:
+        error_line("--worker cannot be scheduled with --at")
+        return EXIT_USAGE
+
     at = getattr(args, "at", None)
     at_ts = None
     if at is not None:
@@ -217,17 +240,44 @@ def cmd_start(args) -> int:
             return EXIT_LAUNCHER
     heavy = bool(getattr(args, "heavy", False))
     force_concurrent = bool(getattr(args, "force_concurrent", False))
+    need_mb = getattr(args, "need_mb", None)
+    start_anyway = bool(getattr(args, "start_anyway", False))
+    if need_mb is not None and need_mb <= 0:
+        error_line("--need-mb must be a positive number of MB")
+        return EXIT_USAGE
     owner = owner_from_env()
+
+    worker_block = None
+    if worker:
+        from proc_lib import worker as worker_mod
+
+        try:
+            worker_block = worker_mod.check_start(
+                worker, model, effort, cmd, cwd, os.environ | job_env
+            )
+        except worker_mod.WorkerError as e:
+            error_line(str(e))
+            return EXIT_USAGE
 
     def op():
         existing = load_record(name)
         if existing is not None:
-            existing = reconcile(existing)
-            save_record(existing)
+            before = existing.copy()
+            reconcile(existing)
             status = existing.get("status")
-            if at_ts is not None and status == RUNNING and os.environ.get(ENV_JOB_NAME) == name:
+            if existing != before:
+                save_record(existing)
+            if at_ts is not None and status == RUNNING and _inside_job(existing):
                 spec = run_spec(
-                    cmd, cwd, args.timeout, masked_env(job_env), heavy, force_concurrent, at_ts
+                    cmd,
+                    cwd,
+                    args.timeout,
+                    masked_env(job_env),
+                    heavy,
+                    force_concurrent,
+                    at_ts,
+                    need_mb,
+                    start_anyway,
                 )
                 set_next_run(existing, spec, dict(os.environ) | job_env)
                 save_record(existing)
@@ -256,7 +306,15 @@ def cmd_start(args) -> int:
         if at_ts is not None:
             logp = log_path(name)
             meta = run_spec(
-                cmd, cwd, args.timeout, masked_env(job_env), heavy, force_concurrent, at_ts
+                cmd,
+                cwd,
+                args.timeout,
+                masked_env(job_env),
+                heavy,
+                force_concurrent,
+                at_ts,
+                need_mb,
+                start_anyway,
             ) | {
                 "name": name,
                 "pid": None,
@@ -289,6 +347,17 @@ def cmd_start(args) -> int:
                 error_line(str(e))
                 return EXIT_USAGE
 
+        if not start_anyway:
+            try:
+                refusal = shortfall(name, need_mb)
+            except MemoryCheckError as e:
+                error_line(str(e))
+                return EXIT_USAGE
+            if refusal:
+                error_line(refusal)
+                _diag(f"refused {name}: {refusal}")
+                return EXIT_NO_MEMORY
+
         try:
             meta = spawn_job(
                 name,
@@ -304,11 +373,16 @@ def cmd_start(args) -> int:
             return EXIT_USAGE
         if owner:
             meta["owner"] = owner
+        if worker_block is not None:
+            meta["worker"] = worker_block
         save_record(meta)
         _note_session(meta)
         _diag(f"started {name} pid={meta['pid']} pgid={meta['pgid']}")
         print(f"started '{name}' pid={meta['pid']} pgid={meta['pgid']}")
         print(f"log: {meta['log_path']}")
+        if worker_block is not None:
+            harness = worker_block["harness"]
+            print(f"worker: {harness} {worker_block['model']} in {worker_block['worktree']}")
         return 0
 
     return core.with_lock(op)
@@ -345,7 +419,7 @@ def cmd_reschedule(args) -> int:
             m["scheduled_ts"] = at_ts
             m["scheduled_iso"] = iso_utc(at_ts)
         elif status == RUNNING:
-            if os.environ.get(ENV_JOB_NAME) != name:
+            if not _inside_job(m):
                 error_line(f"job '{name}' is running; only the job itself may set its next run")
                 return EXIT_USAGE
             spec = run_spec(
@@ -383,6 +457,15 @@ def _launch_one(name: str, now: float) -> str | None:
             heavy_job_lock.check_free(name, bool(m.get("force_concurrent")))
         except heavy_job_lock.HeavyJobBusy as e:
             print(f"deferred '{name}': {e}")
+            return None
+    if not m.get("start_anyway"):
+        try:
+            refusal = shortfall(name, m.get("need_mb"))
+        except MemoryCheckError as e:
+            print(f"deferred '{name}': {e}")
+            return None
+        if refusal:
+            print(f"deferred '{name}': {refusal}")
             return None
     try:
         new = spawn_job(
@@ -426,14 +509,16 @@ def cmd_launch_due(args) -> int:
     jobs = live_index()
     entries = len(jobs)
     finalised = 0
-    dead = [
-        n
+    dead = {
+        n: e
         for n, e in jobs.items()
-        if e.get("status") == RUNNING and not is_alive(e.get("pid"), e.get("st"))
-    ]
-    for name in dead:
-        core.with_lock(lambda name=name: reconcile_and_save(name))
-        finalised += 1
+        if e.get("status") == RUNNING and job_alive(_entry_meta(n, e)) is False
+    }
+    for name, entry in dead.items():
+        _, applied = core.with_lock(
+            lambda name=name, entry=entry: settle_record(name, entry, False, indexed=True)
+        )
+        finalised += applied
     if dead:
         jobs = live_index()
     now = core.now()
@@ -512,13 +597,23 @@ def _entry_meta(name: str, e: dict) -> dict:
         "owner": e.get("owner") or {},
         "start_ts": e.get("start"),
     }
+    for field in ("pid_ns", "boot_id", "launch_id", "launch_guard"):
+        if field in e:
+            meta[field] = e[field]
     if e.get("status") == SCHEDULED:
         meta["scheduled_ts"] = e.get("scheduled_ts")
+    if e.get("wk"):
+        meta["wk"] = e["wk"]
     return meta
 
 
-def _list_source(args, from_records: bool) -> tuple[list[dict], set[str]]:
-    session = getattr(args, "session", None)
+def _matches_session(meta: dict, session: str | None) -> bool:
+    return not session or (meta.get("owner") or {}).get("session") == session
+
+
+def _list_source(
+    args, from_records: bool, session: str | None
+) -> tuple[list[dict], set[str], dict[str, dict] | None]:
     want: set[str] = set()
     if getattr(args, "running", False):
         want.add(RUNNING)
@@ -526,36 +621,40 @@ def _list_source(args, from_records: bool) -> tuple[list[dict], set[str]]:
         want.add(SCHEDULED)
     if session and not want:
         names = session_names(session)
-        return [m for n in names if (m := load_record(n)) is not None], want
+        return [m for n in names if (m := load_record(n)) is not None], want, None
     if getattr(args, "all", False) and not want:
-        return all_metas(history=True), want
+        return all_metas(history=True), want, None
     if not want:
         want = set(LIVE)
     entries = {
         n: e
         for n, e in live_index().items()
-        if e.get("status") in want
-        and (not session or (e.get("owner") or {}).get("session") == session)
+        if e.get("status") in want and _matches_session(e, session)
     }
     if from_records:
-        return [m for n in entries if (m := load_record(n)) is not None], want
-    return [_entry_meta(n, e) for n, e in entries.items()], want
+        return [m for n in entries if (m := load_record(n)) is not None], want, None
+    return [_entry_meta(n, e) for n, e in entries.items()], want, entries
 
 
-def _settle(metas: list[dict]) -> list[dict]:
-    stale = [
-        m["name"]
-        for m in metas
-        if m.get("status") == RUNNING and not is_alive(m.get("pid"), m.get("pid_starttime"))
-    ]
+def _settle(metas: list[dict], entries: dict[str, dict] | None = None) -> list[dict]:
+    stale = {}
+    for meta in metas:
+        if session_unsettled(meta):
+            alive = job_alive(meta)
+            if alive is False or (alive is True and meta.get("status") in TERMINAL):
+                name = meta["name"]
+                stale[name] = (meta if entries is None else entries[name], alive)
     if not stale:
         return metas
 
     def op():
-        return {n: reconcile_and_save(n) for n in stale}
+        return {
+            name: settle_record(name, observed, alive, indexed=entries is not None)[0]
+            for name, (observed, alive) in stale.items()
+        }
 
     fresh = core.with_lock(op)
-    return [fresh.get(m["name"]) or m for m in metas]
+    return [m for meta in metas if (m := fresh.get(meta["name"], meta)) is not None]
 
 
 def cmd_reindex(args) -> int:
@@ -565,37 +664,50 @@ def cmd_reindex(args) -> int:
     return 0
 
 
+def _exited_folders(first: str) -> Iterator[Path]:
+    yield core.BASE
+    for day in reversed(history_day_folders()):
+        if day >= first:
+            yield history_root() / day
+
+
 def _exited_since(hours: float) -> list[dict]:
-    dead = [
-        n
-        for n, e in live_index().items()
-        if e.get("status") == RUNNING and not is_alive(e.get("pid"), e.get("st"))
-    ]
-    if dead:
-        core.with_lock(lambda: [reconcile_and_save(n) for n in dead])
+    running = {n: e for n, e in live_index().items() if e.get("status") == RUNNING}
+    _settle([_entry_meta(n, e) for n, e in running.items()], running)
     cutoff = core.now() - hours * 3600
     first = utc_day(cutoff)
     metas = []
     seen: set[str] = set()
-    folders = [core.BASE] + [
-        history_root() / d for d in reversed(history_day_folders()) if d >= first
-    ]
-    for folder in folders:
-        with os.scandir(folder) as it:
+    for folder in _exited_folders(first):
+        try:
+            entries = os.scandir(folder)
+        except FileNotFoundError:
+            continue
+        with entries as it:
             for e in it:
-                if (
-                    not e.name.endswith(".json")
-                    or e.name.startswith(".")
-                    or e.stat().st_mtime < cutoff
-                ):
+                if not e.name.endswith(".json") or e.name.startswith(".") or e.name in seen:
                     continue
-                m = read_json(Path(e.path))
-                if not m or m.get("name") in seen:
+                try:
+                    if e.stat().st_mtime < cutoff:
+                        seen.add(e.name)
+                        continue
+                except FileNotFoundError:
                     continue
-                if m.get("status") in TERMINAL and (m.get("end_ts") or 0) >= cutoff:
-                    seen.add(m.get("name"))
-                    metas.append(m)
-    return metas
+                m = read_record(Path(e.path))
+                if m:
+                    seen.add(e.name)
+                    if m.get("status") in TERMINAL:
+                        metas.append(m)
+    settled = _settle(metas)
+    now = core.now()
+    return [
+        m
+        for m in settled
+        if m.get("status") in TERMINAL
+        and not session_unsettled(m)
+        and m.get("end_ts") is not None
+        and now - hours * 3600 <= m["end_ts"] <= now
+    ]
 
 
 def _list_exited(args) -> list[dict] | None:
@@ -619,20 +731,33 @@ def _list_exited(args) -> list[dict] | None:
     return []
 
 
+def _peak_kb(meta: dict) -> int | None:
+    if meta.get("status") == RUNNING:
+        return session_peak_kb(meta)
+    return (meta.get("cost") or {}).get("maxrss_kb")
+
+
 def cmd_list(args) -> int:
     as_json = getattr(args, "json", False)
     full = getattr(args, "full", False)
     exited = getattr(args, "exited", False)
+    session = getattr(args, "session", None)
     if exited or getattr(args, "since", None) is not None:
         metas = _list_exited(args)
         if metas is None:
             return EXIT_USAGE
         want: set[str] = set()
     else:
-        metas, want = _list_source(args, from_records=full or not as_json)
-        metas = _settle(metas)
-    if want:
-        metas = [m for m in metas if m.get("status") in want]
+        metas, want, entries = _list_source(args, full or not as_json, session)
+        if session and entries is None:
+            metas = [m for m in metas if _matches_session(m, session)]
+        metas = _settle(metas, entries)
+    if want or session:
+        metas = [
+            m
+            for m in metas
+            if (not want or m.get("status") in want) and _matches_session(m, session)
+        ]
 
     def sort_key(m):
         status = m.get("status")
@@ -643,16 +768,30 @@ def cmd_list(args) -> int:
         return (2, -(m.get("start_ts") or 0))
 
     metas.sort(key=sort_key)
+    names = [str(m.get("name") or "") for m in metas]
+    peaks = {name: _peak_kb(m) for name, m in zip(names, metas, strict=True)}
+    views: dict[str, dict] = {}
+    for name, m in zip(names, metas, strict=True):
+        view = _worker_view(m)
+        if view is None and as_json and not full and m.get("wk"):
+            worker_meta = load_record(name)
+            if worker_meta is not None and _matches_session(worker_meta, session):
+                view = _worker_view(worker_meta)
+        if view is not None:
+            views[name] = view
     if as_json:
-        render = status_json if full else list_json
-        print(json.dumps([render(m) for m in metas], indent=2 if full else None))
+        rows_json = [
+            status_json(m, views.get(name)) if full else list_json(m, peaks[name], views.get(name))
+            for name, m in zip(names, metas, strict=True)
+        ]
+        print(json.dumps(rows_json, indent=2 if full else None))
         return 0
     if not metas:
         print("no jobs")
         return 0
 
     rows = []
-    for m in metas:
+    for name, m in zip(names, metas, strict=True):
         cmd = cmd_str(m)
         if len(cmd) > 50:
             cmd = cmd[:47] + "..."
@@ -663,12 +802,24 @@ def cmd_list(args) -> int:
                 str(m.get("pid") or "-"),
                 m.get("status", "?"),
                 elapsed(m),
+                peak_text(peaks[name]),
                 ("-" if to is None else f"{to}s"),
                 iso_short(m["scheduled_ts"]) if m.get("status") == SCHEDULED else "-",
+                worker_cell(views.get(name)),
                 cmd,
             ]
         )
-    headers = ["NAME", "PID", "STATUS", "ELAPSED", "TIMEOUT", "START", "CMD"]
+    headers = [
+        "NAME",
+        "PID",
+        "STATUS",
+        "ELAPSED",
+        "PEAK",
+        "TIMEOUT",
+        "START",
+        "WORKER",
+        "CMD",
+    ]
     widths = [len(h) for h in headers]
     for r in rows:
         for i, c in enumerate(r):
@@ -680,15 +831,33 @@ def cmd_list(args) -> int:
     return 0
 
 
+def _worker_view(meta: dict):
+    if not isinstance(meta.get("worker"), dict):
+        return None
+    if session_unsettled(meta) and job_alive(meta) is not True:
+        return None
+    from proc_lib import worker as worker_mod
+
+    return worker_mod.snapshot(meta)
+
+
 def cmd_status(args) -> int:
-    m = current_record(args.name)
+    if getattr(args, "confirm_legacy_end", False):
+        try:
+            m = core.with_lock(lambda: confirm_legacy_end(args.name))
+        except (ValueError, OSError) as error:
+            error_line(f"cannot confirm legacy end for {args.name!r}: {error}")
+            return EXIT_USAGE
+    else:
+        m = current_record(args.name)
     if m is None:
         error_line(f"no such job: {args.name}")
         return EXIT_NOTFOUND
+    view = _worker_view(m)
     if getattr(args, "json", False):
-        print(json.dumps(status_json(m), indent=2))
+        print(json.dumps(status_json(m, view), indent=2))
     else:
-        print("\n".join(status_lines(m)))
+        print("\n".join(status_lines(m, view)))
     return 0
 
 
@@ -741,7 +910,7 @@ def cmd_logs(args) -> int:
                 sys.stdout.flush()
             cur = current_record(args.name)
             status = cur.get("status") if cur else None
-            if status in TERMINAL:
+            if status in TERMINAL and not session_unsettled(cur):
                 tail = fh.read()
                 if tail:
                     sys.stdout.write(tail)
@@ -766,7 +935,7 @@ def cmd_wait(args) -> int:
             error_line(f"no such job: {args.name}")
             return EXIT_NOTFOUND
         status = cur.get("status")
-        if status in TERMINAL:
+        if status in TERMINAL and not session_unsettled(cur):
             print(verdict_line(cur))
             return 0 if job_succeeded(cur) else EXIT_JOB_FAILED
         if core.now() >= deadline:
@@ -775,109 +944,169 @@ def cmd_wait(args) -> int:
         time.sleep(0.5)
 
 
+def _launch_identity(meta: dict) -> tuple | None:
+    name, launch_id, boot_id, pid_ns = (
+        meta.get(field) for field in ("name", "launch_id", "boot_id", "pid_ns")
+    )
+    pid, starttime = meta.get("pid"), meta.get("pid_starttime")
+    guard = meta.get("launch_guard")
+    if (
+        not all(isinstance(value, str) and value for value in (name, launch_id, boot_id, pid_ns))
+        or type(pid) is not int
+        or pid <= 0
+        or type(starttime) is not int
+        or starttime <= 0
+        or not isinstance(guard, list)
+        or len(guard) != 3
+        or any(type(value) is not int for value in guard)
+    ):
+        return None
+    fd, device, inode = guard
+    if fd < 3 or device < 0 or inode <= 0:
+        return None
+    return (name, launch_id, boot_id, pid_ns, pid, starttime, fd, device, inode)
+
+
 def cmd_kill(args) -> int:
+    sig = signal.SIGKILL if args.force else signal.SIGTERM
+
     def op():
-        m = load_record(args.name)
-        if m is None:
+        meta = load_record(args.name)
+        if meta is None:
             return ("notfound", None)
-        before = m.get("status")
-        reconcile(m)
-        if m.get("status") != before:
-            save_record(m)
-        if m.get("status") in TERMINAL:
-            return ("already", m)
-        if m.get("status") == SCHEDULED:
-            m.update(status=KILLED, end_ts=core.now())
-            save_record(m)
+        before = meta.copy()
+        expected = getattr(args, "launch_id", None)
+        if expected is not None and meta.get("launch_id") != expected:
+            return ("changed", meta)
+        if meta.get("status") == SCHEDULED:
+            meta.update(status=KILLED, end_ts=core.now())
+            save_record(meta)
             drop_schedenv(args.name)
-            return ("cancelled", m)
-        if m.pop("next_run", None):
-            drop_schedenv(args.name)
-            save_record(m)
-
-        pid = m.get("pid")
-        sid = pid
-        if not is_alive(pid, m.get("pid_starttime")):
-            reconcile(m)
-            save_record(m)
-            return ("already", m)
-
-        sig = signal.SIGKILL if args.force else signal.SIGTERM
-        signaled = core.signal_session(sid, sig)
-        if signaled == 0:
-            m["status"] = KILLED
-            m["end_ts"] = core.now()
-            ec = read_rc(m)
-            if ec is not None:
-                m["exit_code"] = ec
-            save_record(m)
-            return ("gone", m)
-        return ("signaled", m, sig)
+            return ("cancelled", meta)
+        reconcile(meta)
+        if meta != before:
+            save_record(meta)
+        if meta.get("status") != RUNNING:
+            return ("unverified" if session_unsettled(meta) else "already", meta)
+        count = core.signal_session(meta, sig)
+        if count is None:
+            return ("unverified", meta)
+        return ("drain", meta, count)
 
     res = core.with_lock(op)
-    tag = res[0]
-    _diag(f"kill {args.name}: {tag}")
+    tag, meta = res[:2]
+    _diag(f"kill {args.name}: " + ("signaled" if tag == "drain" and res[2] else tag))
     if tag == "notfound":
         error_line(f"no such job: {args.name}")
         return EXIT_NOTFOUND
+    if tag == "changed":
+        return _rm_changed(args.name)
+    if tag == "unverified":
+        return _kill_unverified(meta)
     if tag == "already":
-        m = res[1]
-        ec = m.get("exit_code")
-        print(f"{args.name}: already {m.get('status')} (exit_code={ec})")
-        return 0
-    if tag == "gone":
-        print(f"{args.name}: process already gone -> marked killed")
+        print(f"{args.name}: already {meta.get('status')} (exit_code={meta.get('exit_code')})")
         return 0
     if tag == "cancelled":
         print(f"{args.name}: scheduled start cancelled")
         return 0
 
-    m = res[1]
-    sig = res[2]
-    sid = m.get("pid")
-
-    if sig == signal.SIGTERM:
-        deadline = core.now() + core.KILL_GRACE_SECONDS
-        while core.now() < deadline:
-            if not session_alive(sid):
-                break
-            core.signal_session(sid, signal.SIGTERM)
-            time.sleep(0.2)
-    for _ in range(core.KILL_DRAIN_POLLS):
-        if not session_alive(sid):
-            break
-        core.signal_session(sid, signal.SIGKILL)
-        time.sleep(0.1)
+    count, confirmed_empty = _drain_session(meta, sig, res[2])
 
     def finalize():
-        cur = load_record(args.name) or m
-        if cur.pop("next_run", None):
-            drop_schedenv(args.name)
-        survivors = session_members(sid)
-        if survivors:
+        cur = load_record(args.name)
+        if cur is None or cur.get("launch_id") != meta.get("launch_id"):
+            return ("changed", None)
+        status = cur.get("status")
+        if status != RUNNING:
+            identity = _launch_identity(meta)
+            if (
+                isinstance(status, str)
+                and status in TERMINAL
+                and cur.get("session_ended") is True
+                and cur.get("name") == args.name
+                and identity is not None
+                and _launch_identity(cur) == identity
+            ):
+                try:
+                    if job_members(meta, require_original_leader=True) == []:
+                        return ("already", status)
+                except (OSError, ValueError) as error:
+                    return ("unverified", error)
+            return ("changed", None)
+        members = [] if confirmed_empty and cur == meta else job_members(cur)
+        if members is None:
+            return ("unverified", None)
+        if members:
+            survivors = [pid for pid, _ in members]
             cur["kill_survivors"] = survivors
             save_record(cur)
-            return survivors
+            return ("survived", survivors)
+        if count == 0:
+            settled, applied = settle_record(args.name, cur, False)
+            if applied and settled is not None:
+                return ("already", settled["status"])
+            return ("changed", None)
+
         cur.pop("kill_survivors", None)
-        cur["status"] = KILLED
-        cur["end_ts"] = core.now()
+        cancelled = cur.pop("next_run", None)
+        cur.update(status=KILLED, end_ts=core.now(), session_ended=True)
         ec, job_cost = read_rc_file(cur)
         if ec is not None:
             cur["exit_code"] = ec
         if job_cost:
             cur["cost"] = job_cost
         save_record(cur)
-        return []
+        if cancelled is not None:
+            drop_schedenv(args.name)
+        return ("killed", None)
 
-    survivors = core.with_lock(finalize)
-    if survivors:
+    outcome, detail = core.with_lock(finalize)
+    if outcome == "changed":
+        error_line(f"{args.name}: record changed during kill; the current record was not modified")
+        return EXIT_KILL_SURVIVORS
+    if outcome == "unverified":
+        return _kill_unverified(meta, detail)
+    if outcome == "survived":
         error_line(
-            f"{args.name}: NOT killed - session {sid} still has live members "
-            f"after SIGKILL: pids {', '.join(map(str, survivors))}"
+            f"{args.name}: NOT killed - session {meta['pid']} still has live members "
+            f"after SIGKILL: pids {', '.join(map(str, detail))}"
         )
         return EXIT_KILL_SURVIVORS
-    print(f"{args.name}: killed (sid {sid})")
+    if outcome == "already":
+        print(f"{args.name}: already {detail}")
+    else:
+        print(f"{args.name}: killed (sid {meta['pid']})")
     return 0
+
+
+def _kill_unverified(meta: dict, cause: Exception | None = None) -> int:
+    observation = f"; {type(cause).__name__}: {cause}" if cause is not None else ""
+    error_line(
+        f"kill {meta['name']}: cannot verify session ownership or safely signal "
+        f"(pid={meta.get('pid')}, pid_ns={meta.get('pid_ns')}){observation}; "
+        "pending starts preserved"
+    )
+    return EXIT_KILL_SURVIVORS
+
+
+def _drain_session(meta: dict, sig: int, count: int) -> tuple[int, bool]:
+    if sig == signal.SIGTERM:
+        deadline = time.monotonic() + core.KILL_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            if job_members(meta) == []:
+                return count, True
+            signaled = core.signal_session(meta, signal.SIGTERM)
+            if signaled is not None:
+                count += signaled
+            time.sleep(0.2)
+    for _ in range(core.KILL_DRAIN_POLLS):
+        if job_members(meta) == []:
+            return count, True
+        signaled = core.signal_session(meta, signal.SIGKILL)
+        if signaled is not None:
+            count += signaled
+        time.sleep(0.1)
+    return count, False
 
 
 def _job_files(name: str, m: dict | None) -> list[Path]:
@@ -886,44 +1115,19 @@ def _job_files(name: str, m: dict | None) -> list[Path]:
     files = [meta_path(name)] + ([hp] if hp else [])
     files += [Path(m[k]) for k in ("log_path", "rc_path") if m and m.get(k)]
     for h in homes:
-        files += [h / f"{name}.log", h / f"{name}.rc", h / f"{name}.rss"]
+        files += [
+            h / f"{name}.log",
+            h / f"{name}.rc",
+            h / f"{name}.rss",
+            h / f"{name}.worker",
+        ]
     return list(dict.fromkeys(files))
 
 
 def _rm_one(name: str, force: bool) -> int:
-    def op():
-        m = load_record(name)
-        if m is None:
-            return ("notfound", None)
-        before = m.get("status")
-        reconcile(m)
-        if m.get("status") != before:
-            save_record(m)
-        if m.get("status") == RUNNING and not force:
-            return ("running", m)
-        return ("ok", m)
-
-    res = core.with_lock(op)
-    tag, m = res
-    if tag == "notfound":
-        error_line(f"no such job: {name}")
-        return EXIT_NOTFOUND
-    if tag == "running":
-        error_line(
-            f"job '{name}' is still running; use `proc kill {name}` "
-            f"first or `proc rm --force {name}`"
-        )
-        return EXIT_USAGE
-
-    if m.get("status") == RUNNING and force:
-        kargs = types.SimpleNamespace(name=name, force=True)
-        krc = cmd_kill(kargs)
-        if krc not in (0, EXIT_NOTFOUND):
-            return krc
-
-    def do_remove():
+    def remove(meta):
         hlock = core.BASE / "heavy_job" / f"{name}.lock"
-        for f in (*_job_files(name, m), hlock, schedenv_path(name)):
+        for f in (*_job_files(name, meta), hlock, schedenv_path(name)):
             try:
                 f.unlink()
             except FileNotFoundError:
@@ -931,11 +1135,77 @@ def _rm_one(name: str, force: bool) -> int:
             except OSError as e:
                 error_line(f"could not remove {f}: {e}")
         core.index_set(name, None)
-        return True
 
-    core.with_lock(do_remove)
-    print(f"removed '{name}'")
+    def op():
+        meta = load_record(name)
+        if meta is None:
+            if meta_path(name).exists() or history_record(name) or schedenv_path(name).exists():
+                remove(None)
+                return ("unreadable", None)
+            return ("notfound", None)
+        before = meta.copy()
+        reconcile(meta)
+        status = meta.get("status")
+        if meta != before:
+            save_record(meta)
+            if status == SCHEDULED:
+                return ("changed", None)
+        if status == RUNNING:
+            return ("running", meta)
+        if session_unsettled(meta):
+            return ("unverified", meta)
+        if meta.get("next_run"):
+            return ("changed", None)
+        remove(meta)
+        return ("removed", None)
+
+    tag, meta = core.with_lock(op)
+    if tag == "notfound":
+        error_line(f"no such job: {name}")
+        return EXIT_NOTFOUND
+    if tag == "changed":
+        return _rm_changed(name)
+    if tag == "unverified":
+        return _kill_unverified(meta)
+    if tag == "running":
+        if not force:
+            error_line(
+                f"job '{name}' is still running; use `proc kill {name}` "
+                f"first or `proc rm --force {name}`"
+            )
+            return EXIT_USAGE
+        if not meta.get("launch_id"):
+            return _kill_unverified(meta)
+        krc = cmd_kill(types.SimpleNamespace(name=name, force=True, launch_id=meta["launch_id"]))
+        if krc != 0:
+            return krc
+
+        def remove_killed():
+            cur = load_record(name)
+            if (
+                cur is None
+                or cur.get("launch_id") != meta.get("launch_id")
+                or cur.get("status") not in TERMINAL
+                or session_unsettled(cur)
+                or cur.get("next_run")
+            ):
+                return False
+            remove(cur)
+            return True
+
+        if not core.with_lock(remove_killed):
+            return _rm_changed(name)
+
+    if tag == "unreadable":
+        print(f"removed '{name}' (its record was unreadable)")
+    else:
+        print(f"removed '{name}'")
     return 0
+
+
+def _rm_changed(name: str) -> int:
+    error_line(f"{name}: record changed during removal; the current record was not removed")
+    return EXIT_KILL_SURVIVORS
 
 
 def cmd_rm(args) -> int:
@@ -968,6 +1238,12 @@ def cmd_clean(args) -> int:
         m = load_record(name)
         if not expired(m):
             return False
+        before = m.copy()
+        reconcile(m)
+        if m != before:
+            save_record(m)
+        if not expired(m) or session_unsettled(m) or m.get("next_run"):
+            return False
         for f in _job_files(name, m):
             with contextlib.suppress(FileNotFoundError):
                 f.unlink()
@@ -997,8 +1273,7 @@ def cmd_archive(args) -> int:
         m = read_json(meta_path(name))
         if not m or m.get("status") not in TERMINAL or m.get("name") != name:
             return False
-        archive_record(m)
-        return True
+        return archive_record(m)
 
     with os.scandir(core.BASE) as it:
         names = sorted(e.name[:-5] for e in it if e.name.endswith(".json") and e.is_file())
@@ -1006,15 +1281,6 @@ def cmd_archive(args) -> int:
         if core.with_lock(lambda name=name: one(name)):
             moved.append(name)
 
-    def forget():
-        jobs = index_locked()
-        gone = [n for n in moved if n in jobs]
-        for n in gone:
-            del jobs[n]
-        if gone:
-            write_index(jobs)
-
-    core.with_lock(forget)
     kept = len(names) - len(moved)
     print(f"archived {len(moved)} finished job(s); live folder keeps {kept} record(s)")
     return 0

@@ -154,3 +154,35 @@ def test_rm_clears_heavy_lock():
     assert lock.exists()
     commands.cmd_rm(ns(name=["hv"], force=False))
     assert not lock.exists()
+
+
+def test_rm_removes_a_job_whose_record_and_schedenv_are_zero_bytes(capsys):
+    record = core.BASE / "broken.json"
+    sched = core.BASE / "broken.schedenv"
+    record.write_bytes(b"")
+    sched.write_bytes(b"")
+    capsys.readouterr()
+    rc = commands.cmd_rm(ns(name=["broken"], force=False))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "removed 'broken'" in out
+    assert "no such job" not in out
+    assert not record.exists()
+    assert not sched.exists()
+
+
+def test_rm_of_an_unreadable_record_reports_its_path_once(capsys):
+    record = core.BASE / "unread-rm.json"
+    record.write_bytes(b"")
+    capsys.readouterr()
+    assert commands.cmd_rm(ns(name=["unread-rm"], force=False)) == 0
+    err = capsys.readouterr().err
+    lines = [ln for ln in err.splitlines() if "unreadable" in ln and str(record) in ln]
+    assert len(lines) == 1
+
+
+def test_rm_of_an_unknown_name_is_still_not_found(capsys):
+    rc = commands.cmd_rm(ns(name=["ghost-rm"], force=False))
+    assert rc == registry.EXIT_NOTFOUND
+    err = capsys.readouterr().err
+    assert "no such job: ghost-rm" in err

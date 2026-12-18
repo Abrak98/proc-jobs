@@ -13,7 +13,7 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
 ## Rationale / Key decisions
 - **JSON-per-job registry, not a database.** One `<name>.json` file under `$PROC_HOME` per
   job, guarded by a single `flock` on `.lock` for the whole registry. Zero runtime
-  dependencies (stdlib-only, per `CLAUDE.md`'s hard invariant) and trivially inspectable by
+  dependencies (stdlib-only, per the hard invariants in `AGENTS.md`) and trivially inspectable by
   hand or by `cat`.
 - **A finished job keeps its flat path for a day, then the daily sweep moves it to a history
   folder.** 99.6 % of a long-lived registry was finished jobs (70,837 files, +2,100 to 11,100
@@ -30,12 +30,12 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   scheduled jobs never move. So a finished job keeps its path for at least 24 h and the flat
   folder holds about two days of finished jobs. `load_record`, so `status`, `logs`, `wait`, `rm`,
   `clean` and `list --all`, finds a job in the flat folder first and then in the history folders
-  (at most the retention bound of stat calls). A finished name is still refused by `start`
+  (one lookup per retained day, including older days kept for unsettled records). A finished name is still refused by `start`
   until `rm`. A job that asked for a next run is re-armed as `scheduled` and never moved.
-- **Retention deletes whole day folders, once a day, with no timer.** The same first call reads
+- **Retention deletes settled day folders, once a day, with no timer.** The same first call reads
   `history/.swept`; when it is not today's date it writes it first (creating `history/` when
-  absent), then removes every day folder older than the bound with one `rmtree` each, never a
-  single file, then moves the flat jobs above. The bound is 14 days; it is read only on that
+  absent), then removes an old day folder as a unit under the registry lock only when its job
+  records are settled and have no pending schedule, then moves the flat jobs above. The bound is 14 days; it is read only on that
   first call from `PROC_HISTORY_DAYS`, else `history_days` in `~/.config/proc` (default
   registry), or `<home>/history_days` for any other `$PROC_HOME`, like the cost alert's
   command. A day folder is deleted when its date is earlier than today minus the bound, so
@@ -44,8 +44,10 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
 - **`list --exited --since H` reads the live folder and only the day folders its window
   covers.** The live folder (jobs not yet swept) and the folders from the UTC day of `now - H`
   to today are scanned; a record file last written before the window is skipped unopened (a record is written at, or after, the end), the rest are opened and
-  kept when `end_ts` is inside the window. Running jobs whose process has gone are finalised
-  first so a job that just ended is not missed.
+  reconciled before checking for a confirmed terminal state and an `end_ts` inside the window.
+  Running jobs whose process has gone are finalised first so a job that just ended is not missed.
+  History day folders are enumerated after the live scan, so a record archived before it can
+  be read in the live folder can still be found in history.
 - **`proc archive` is the one-time move of a flat registry**, by the same `archive_record`: every
   finished record still in the live folder, whatever its age, moves with its files, those past
   the bound are deleted,
@@ -55,12 +57,16 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   find the few live ones cost seconds of CPU and tens of MB of reads every minute. `.live-index`
   (deliberately not `*.json`, so a reader globbing records never takes it for one) maps each
   live job to the fields the routine paths need: status, `scheduled_ts`, `pid` and starttime
-  (liveness without opening the record), whether it asked for a next run, and its owner and
-  start time (everything `list --json` shows, so a live listing opens no record).
+  (liveness without opening the record), whether it asked for a next run, its owner and
+  start time, the full record's digest for a running entry, and its worker harness (`wk`; an unknown key to older readers, which means the
+  worker view is fetched — everything `list --json` shows, so a live listing opens no record).
   `save_record` keeps it in step with the record under the same lock: a job that goes live or
   changes while live is indexed BEFORE its record is written, a job that stops being live
   leaves the index AFTER, so a crash between the two writes leaves at worst a finished job
-  still listed (the next reconcile removes it), never a live job the index does not know. The
+  still listed (the next reconcile removes it), never a live job the index does not know. A
+  liveness result read outside the lock can be reused only when the full record's digest still
+  matches under the lock. Indexed results also require all the sampled index fields to match
+  the entry derived from the record; otherwise they cannot authorize a transition. The
   index is replaced atomically, so it is read without the lock. A missing, unreadable or
   other-version index is rebuilt by one full scan under the lock (`proc reindex` does the same
   on demand). `sessions/<id>` is an append-only list of the job names a session started, any
@@ -100,33 +106,31 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   from before this field says so too. Rejected: a Python wrapper (about 10 MB resident per
   job) and the systemd scope's `memory.peak` (a scope exists only for jobs the launcher
   starts, not for `proc start` from a shell or a chat).
-- **PID-reuse guard via `/proc/<pid>/stat` starttime, not PID alone.** A bare `os.kill(pid, 0)`
-  cannot distinguish "our job is still alive" from "the PID was recycled by an unrelated
-  process." Every launch captures the kernel starttime (`capture_starttime`) and every
-  liveness check (`is_alive`) demands it match — a mismatch, or a starttime we never captured,
-  is treated as not-ours (fail closed, never signal a process we didn't launch).
-- **Session-based signaling, not process-group.** The job is launched with
-  `start_new_session=True` so the bash wrapper becomes the session leader. `kill`/escalation
-  signal every live member of that *session* (`session_members` / `signal_session`), not
-  `killpg` on the recorded pgid: coreutils `timeout` forks the real command into its own
-  process group, so a pgid-only signal would never reach it. Session id is inherited by every
-  descendant, survives reparenting to init, and is not touched by `timeout` — the one property
-  a signal-delivery mechanism needs here.
-- **Each session member is re-verified right before its signal.** The scan of `/proc`
-  (`session_scan`) records every member's starttime; `signal_member` pins the process with a
-  pidfd (`os.pidfd_open`), re-reads `/proc/<pid>/stat`, and signals through the pidfd
-  (`signal.pidfd_send_signal`) only when starttime and session still match and the process is
-  not dead, so a pid freed and reused between the scan and the signal is never hit. Without
-  pidfd support (an old kernel) the same check runs and a plain `os.kill` follows, leaving a
-  window of microseconds rather than the scan's duration. Known limit, by design: a
-  descendant that calls `setsid()` leaves the session and is no longer reached by `kill`.
+- **Session ownership, not PID or SID alone.** A job records its boot, PID namespace,
+  leader starttime and an inherited anonymous launch guard. The process view must
+  match before liveness, counters or signaling can use it. The live leader or a
+  guarded member of its session proves ownership; an ambiguous observation is not
+  an exit. A positively identified session restores a prematurely exited record,
+  even when the wrapper previously wrote an exit code. All terminal records with a
+  recorded PID require confirmed session end, including legacy records with an exit code.
+  An unverified closure cannot authorize removal, history expiry or a terminal wait verdict.
+  A confirmed end is remembered in the record. The full protocol is in `procfs.spec.md`.
+- **Explicit upgrade on the original host.** `status NAME --confirm-legacy-end`
+  allows an owner to settle one pre-guard record without attributing any process to
+  it. The registry is single-host: an earlier boot cannot retain live processes.
+  Require the recorded namespace, an independently verified empty session and
+  matching wrapper evidence. Never accept partial modern identities, signal,
+  remove files or promote a pending run. Ordinary reconciliation remains strict.
+- **Pidfds only.** Revalidate each member's starttime, SID and ownership after opening
+  its pidfd and signal through that handle. Refuse when safe delivery is unavailable.
+  A descendant that calls `setsid()` leaves the managed session.
 - **`.rc` sidecar for the real exit code.** `proc` is never the parent of the detached job
   across separate CLI invocations, so it cannot `waitpid` for an exit code. The launched
   command is wrapped in a small bash script that captures `$?` and writes it to a `.rc` file
   before exiting; `reconcile` reads that file once liveness checks show the job is gone.
 - **Hard caps on every blocking path.** `logs --follow` auto-stops after
   `FOLLOW_HARD_CAP_SECONDS` (600s); `wait` defaults to a 3600s deadline. Reflects the
-  `CLAUDE.md` invariant "never hang" — a supervisor that can itself hang defeats its purpose.
+  `AGENTS.md` invariant "never hang" — a supervisor that can itself hang defeats its purpose.
 - **Re-signal-until-drained on kill, not signal-once.** `cmd_kill` loops re-sending
   SIGTERM (grace period) then SIGKILL to every live session member, because a process tree
   still forking children when the first signal lands could otherwise let a late-forked
@@ -135,8 +139,11 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   rescans the session under the lock; if a member is still alive (a process in
   uninterruptible sleep, say) it does not write `killed`: the status stays `running`, the
   record gets `kill_survivors` (the pids), stderr names them and the exit code is
-  `EXIT_KILL_SURVIVORS` (8). A job recorded as killed with live children would hold locks and
-  memory nobody accounts for. `rm --force` stops on that code and keeps the record.
+  `EXIT_KILL_SURVIVORS` (8). Unverified ownership, unavailable pidfds or a changed
+  record also return 8 without marking the run killed. Pending starts survive a refusal,
+  and a next run promoted by natural exit is not cancelled by the stale kill. The
+  final write checks that the record still names the same run. `rm --force` also
+  refuses to remove a replacement or a newly promoted schedule.
 - **Atomic writes via temp-file + `os.replace`.** `save_record` never leaves a half-written
   `<name>.json` visible to a concurrent reader. `read_rc` reads the first line only, so the
   cost lines after the exit code never change what an older reader sees.
@@ -173,10 +180,19 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   the job (recognised by `PROC_JOB_NAME`, set in every job's environment) records `next_run`
   on the running entry; `reconcile` turns the entry into `scheduled` when the run ends.
   `kill` drops it. The log is kept across runs.
+- **A model worker is a normal job with a checked start and a lazy view.** `start --worker
+  claude|codex --model M [--effort E]` validates the harness's stream flags, the argv's model,
+  argv secrets and a cwd inside a linked worktree (`proc_lib.worker`, `worker.spec.md`) before
+  the registry lock, stores a `worker` block on the record, and leaves everything else to the
+  ordinary job path. `status` and `list` compute the live view on read from the job's log, the
+  worktree's git diff and the session's CPU, caching the parse in `<name>.worker`; `launch-due`
+  never imports the module. The view is the single source of model-level fields for the layers
+  above.
 - **No retry of a failed scheduled start.** A start that cannot spawn (missing cwd, no
   `timeout` binary) becomes `exited` with `launch_error` and a line in the log; silently
-  re-trying every minute would hide it. A `--heavy` entry whose lock is busy stays scheduled
-  and is retried by the next pass.
+  re-trying every minute would hide it. A `--heavy` entry whose lock is busy, or an entry whose
+  expected memory is above `MemAvailable` (`memory_check.spec.md`), stays scheduled and is
+  retried by the next pass.
 
 ## Rejected alternatives
 - **`sleep` inside the job until the wanted time.** Rejected: the job holds a process and
@@ -195,6 +211,9 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   second long-lived process, both of which the supervisor is explicitly meant to avoid needing.
 
 ## Acceptance criteria
+- GIVEN a legacy job with matching namespace and wrapper evidence WHEN the owner
+  explicitly confirms its end on the original host THEN only a verified empty
+  session is settled (`test_safety.py`).
 - GIVEN a registry of any size WHEN `launch-due` runs with nothing due THEN it opens no job
   record, takes no lock, reads under 1 MB and uses under 0.3 CPU s.
 - GIVEN a job started via `cmd_start` WHEN it exits (any cause) THEN a subsequent `cmd_status`
@@ -210,6 +229,11 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   forever.
 - GIVEN two `proc` invocations race on the same registry WHEN both write THEN the flock
   serializes them and no `<name>.json` is left truncated or corrupted.
+- GIVEN a worker start WHEN a check of `worker.spec.md` fails THEN exit 2, one line, no record,
+  log or process; WHEN it succeeds THEN the record's `worker` block and the live view exist.
+- GIVEN `proc status --json` / `proc list --json` on a worker WHEN they run THEN the `worker`
+  object has the view's fields; a plain job's row has no `worker` key and the text table's
+  `WORKER` cell is `-`.
 
 ## State
 Persistent state lives under `$PROC_HOME` (default `~/.local/state/proc`), resolved once at import
@@ -223,11 +247,15 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
   cost (`times` lines, `io <key>: <value>` lines, then `maxrss_kb <n>` or `maxrss_note <why>`).
 - `<name>.rss` — GNU time's side file for the peak RSS; the wrapper deletes it once folded into
   `.rc` (`rm`/`gc` also remove a leftover one).
-- `.live-index` — JSON `{"version": 2, "jobs": {name: entry}}` of the running and scheduled
+- `<name>.worker` — a model worker's parsed stream state (offset, counters, diff, CPU sample)
+  and, once the job is terminal, the frozen final view; written on read without the registry
+  lock and moved with the log into history (`worker.spec.md`).
+- `.live-index` — JSON `{"version": 4, "jobs": {name: entry}}` of the running and scheduled
   jobs (see Rationale); written only under the lock, read lock-free.
 - `sessions/<id>` — job names (one per line) a Claude session started, any state.
 - `cost/<date>.jsonl`, `cost-alert/<date>/` — see `cost.spec.md`.
 - `.lock` — registry-wide flock file, created on demand, never deleted.
+- `peaks/<name>.json` — the last 5 peak RSS figures (kB) of a job name, owned by `proc_lib.registry`; survives `rm`.
 - `heavy_job/<name>.lock` — owned by `proc_lib.heavy_job_lock`, referenced (not written) here
   for cleanup in `_rm_one`.
 
@@ -235,7 +263,10 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
 - `cmd_start(args) -> int` — launch `args.cmd` detached under `args.name`; refuses a duplicate
   running name; wraps in `timeout` if `--timeout` given; merges `args.env` (`KEY=VAL` list,
   malformed pair -> `EXIT_USAGE`, nothing launched) over the caller's environment; writes the
-  registry entry; returns 0 or an `EXIT_*` code.
+  registry entry; returns 0 or an `EXIT_*` code. With `args.worker` (`claude`/`codex`) it first
+  runs `worker.check_start` and stores the returned block as the record's `worker`;
+  `args.model`/`args.effort` without `args.worker`, and `args.worker` with `args.at`, are
+  `EXIT_USAGE`.
 - `cmd_list(args) -> int` — print the live jobs (running first, then scheduled by start time)
   read from the index. Cost by form:
   - no flag, `--running`, `--scheduled`, each with or without `--session ID` (then also
@@ -253,12 +284,15 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
   A running entry whose process has gone is finalised first (its record is read and saved under
   one lock section, none when nothing is stale). `--json` prints a compact array of
   `list_json` objects (`name`, `status`, `alive`, `exit_code`, `pid`, `pid_starttime`,
-  `owner`, `start_ts`, `elapsed_s`, plus `scheduled_ts` for a scheduled job); `--full` prints
-  the whole `status_json` record of each instead.
+  `owner`, `start_ts`, `elapsed_s`, plus `scheduled_ts` for a scheduled job, and `worker` for
+  a worker job); `--full` prints the whole `status_json` record of each instead. The text table
+  gains a `WORKER` column before `CMD` (`-` for a plain job); the worker view of a light JSON
+  row is computed only for an index entry that carries `wk`.
 - `cmd_reindex(args) -> int` — rebuild the index and the session lists from every record.
 - `cmd_status(args) -> int` — read (lock-free) and print one job: the verdict line, then
   `log`/`cmd`/`cwd`/timestamps/`timeout`/`env`/`status`+`exit_code` detail lines;
-  `args.json` prints `status_json` instead.
+  `args.json` prints `status_json` instead. A record with a `worker` block also prints the
+  worker lines (or carries the `worker` view in JSON), computed through `worker.snapshot`.
 - `cmd_logs(args) -> int` — print or `--follow` a job's log; follow auto-stops on terminal
   status or the hard cap. `args.since` (`--since TS`) keeps only the lines after `TS`, applied
   before `--tail` and to the initial dump of `--follow` (bytes that arrive later are streamed
@@ -280,7 +314,9 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
   `log_path` first, then every other stored field unchanged.
 - `cmd_kill(args) -> int` — SIGTERM-then-grace-then-SIGKILL (or immediate SIGKILL with
   `--force`) every live member of the job's session; finalizes status to `KILLED` only once the session is
-  empty, else exits `EXIT_KILL_SURVIVORS` naming the surviving pids (status unchanged).
+  empty. A verified concurrent end of the same launch succeeds without rewriting the terminal
+  record. A changed record or unverifiable stop exits `EXIT_KILL_SURVIVORS`; verified surviving
+  members of a still-running job are named without changing its status.
 - `cmd_rm(args) -> int` — remove one or more terminal jobs' metadata/log/rc (and kill first
   under `--force` if still running).
 - `cmd_clean(args) -> int` — remove all terminal jobs older than `--older-than` hours
@@ -288,6 +324,7 @@ via `BASE` (overridable for tests by monkeypatching `core.BASE`):
   record still marked running is left to the reconcile.
 - `is_alive(pid, starttime) -> bool` — the PID-reuse-guarded liveness predicate every other
   method relies on.
+- `job_alive(meta) -> bool | None` — verified live, ended, or unknown; shared by reconcile, status, wait and list.
 - `reconcile(meta) -> dict` — bring one job's recorded status in line with reality; the single
   code path that finalizes a no-longer-alive RUNNING job from its `.rc` sidecar.
 
@@ -318,6 +355,9 @@ Job metadata (`<name>.json`), the schema every method reads/writes:
   "start_ts": float,       # epoch seconds
   "start_iso": str,        # UTC ISO8601
   "pid_starttime": int | null,   # /proc starttime at capture, PID-reuse guard
+  "pid_ns": str, "boot_id": str, # process view of the launcher
+  "launch_id": str, "launch_guard": [fd, device, inode], # inherited run identity
+  "session_ended": true,       # optional; a visible session was confirmed empty
   "timeout": int | null,   # seconds, if --timeout was given
   "env": dict[str, str],   # --env overrides, secret values masked "***"; ABSENT on
                            # entries written before this field existed (read as {})
@@ -337,9 +377,12 @@ Job metadata (`<name>.json`), the schema every method reads/writes:
            "maxrss_kb": int, "maxrss_note": str},  # of a finished job, from its .rc; each key
                            # only if the wrapper recorded it; maxrss_kb is the peak RSS, and
                            # maxrss_note says why it is absent
-  "owner": {"session": str, "project": str}  # from CLAUDE_CODE_SESSION_ID / COORD_PROJECT
+  "owner": {"session": str, "project": str},  # from CLAUDE_CODE_SESSION_ID / COORD_PROJECT
                            # at `start` (scheduling time for --at); each key only if that
                            # variable is set and non-empty; ABSENT if neither is. Never guessed.
+  "worker": {"harness": "claude"|"codex", "binary": str, "model": str, "effort": str|null,
+             "worktree": str, "base": str}  # only on a --worker job (worker.spec.md); the live
+                           # view of the same name replaces it in `status --json`/`list --json`
 }
 ```
 A `scheduled` entry has `pid`, `pgid`, `pid_starttime`, `start_ts`, `start_iso`, `exit_code`
@@ -349,7 +392,8 @@ Exit codes returned by every `cmd_*` function: `0` success/terminal reached, `2`
 (`EXIT_USAGE`) usage error or conflict, `3` (`EXIT_WAIT_TIMEOUT`) wait/follow timed out while
 still running, `4` (`EXIT_NOTFOUND`) named job not found, `5` (`EXIT_JOB_FAILED`) `wait`
 reached a terminal status other than `exited` with rc 0, `6` (`EXIT_LAUNCHER`) no launcher
-backend can fire scheduled jobs, `7` (`EXIT_HOOK_MISSING`) the Claude Code hook is not registered.
+backend can fire scheduled jobs, `7` (`EXIT_HOOK_MISSING`) the Claude Code hook is not registered, `9` (`EXIT_NO_MEMORY`) `start`
+found less memory available than the job is expected to need and was not given `--start-anyway`.
 
 Backward compatibility: every reader tolerates a missing optional field, so an entry written
 by an older version (no `env`) is listed, reconciled, waited on and killed unchanged.
@@ -374,6 +418,7 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
 | pid_starttime | field | |
 | env | field | |
 | alive | field | |
+| worker | field | |
 
 ## Dependencies
 - `proc_lib.launcher` (`specs/proc_lib/launcher.spec.md`) — install/check of the per-minute
@@ -385,6 +430,8 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
 - `proc_lib.heavy_job_lock` (`specs/proc_lib/heavy_job_lock.spec.md`) — optional RAM-exclusivity
   check/claim invoked from `cmd_start` when `args.heavy` is set.
 - `proc_lib.cost` (`specs/proc_lib/cost.spec.md`) — the cost line and alert of a launch pass.
+- `proc_lib.worker` (`specs/proc_lib/worker.spec.md`) — the model-worker start checks and live
+  view, imported only inside `cmd_start`, `cmd_status` and `cmd_list`.
 - The engine is split into `proc_lib.procfs` (`specs/proc_lib/procfs.spec.md`),
   `proc_lib.registry` (`specs/proc_lib/registry.spec.md`), `proc_lib.render`
   (`specs/proc_lib/render.spec.md`), `proc_lib.spawn` (`specs/proc_lib/spawn.spec.md`) and
@@ -412,14 +459,15 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
 - `cmd_launcher(args) -> int` — `status` / `install` / `uninstall` of the launcher backend;
   `status` exits `EXIT_LAUNCHER` when it cannot fire jobs.
 - `cmd_kill` on a `scheduled` entry cancels it (status `killed`, nothing signaled); on a
-  running job it also drops any `next_run`. `cmd_wait` on a `scheduled` job keeps waiting
-  through the start to the end.
+  running job it drops `next_run` only when it records a verified stop as `killed`.
+  A concurrent terminal result and its pending start are left untouched.
+  `cmd_wait` on a `scheduled` job keeps waiting through the start to the end.
 
 ## Test cases
 - GIVEN a job that exits before `proc` ever checks it again WHEN `cmd_status` runs THEN status
   reconciles to `exited` with the exit code recovered from `.rc` (`test_reconcile.py`).
 - GIVEN a job's PID has been reused by a different live process WHEN `cmd_status`/`cmd_kill`
-  runs THEN the job is treated as not-alive, not as the new process (`test_safety.py`).
+  runs THEN the replacement is not attributed or signaled (`test_safety.py`).
 - GIVEN a running job wrapped in `timeout` WHEN `cmd_kill` is called without `--force` THEN
   every session member (wrapper, `timeout`, worker) is signaled and the job finalizes to
   `killed` (`test_kill.py`).
@@ -427,9 +475,8 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
   status is not `killed`, the record's `kill_survivors` and stderr name the pids and the exit
   code is `EXIT_KILL_SURVIVORS` (`test_kill.py`).
 - GIVEN a session member whose pid now has another starttime than the scan recorded (reuse), or
-  that left the session, or is a zombie WHEN `signal_member` / `signal_session` run THEN it
-  is not signaled and not counted; with matching identity it is signaled, with and without
-  pidfd support (`test_safety.py`).
+  that left the session, or is a zombie WHEN `signal_session` runs THEN it is not signaled
+  or counted. Without pidfd support the job is left alone (`test_safety.py`).
 - GIVEN `proc start` immediately followed by `proc kill` (before grandchildren fork) WHEN the
   kill runs THEN no descendant escapes (`test_kill.py`).
 - GIVEN a log whose lines carry times WHEN `cmd_logs --since TS` runs with `TS` between two of
@@ -447,8 +494,8 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
   returns `EXIT_JOB_FAILED`; a clean rc 0 returns 0 (`test_agent_surface.py`).
 - GIVEN `--env API_TOKEN=x --env FOO=1` WHEN the job runs THEN it sees both real values while
   the registry and status output show `API_TOKEN=***` (`test_agent_surface.py`).
-- GIVEN a running entry in the pre-`env` registry format WHEN `list`/`status`/`wait`/`kill`
-  run THEN each works unchanged (`test_agent_surface.py`).
+- GIVEN a legacy running entry without session identity WHEN listed, waited on or killed
+  THEN liveness is unknown, no terminal state is written, and kill refuses (`test_agent_surface.py`).
 
 - GIVEN `start --at` WHEN the time has not come THEN no process exists; WHEN a launch pass
   runs at the time THEN the job runs once even under two concurrent passes, and a fresh
@@ -492,8 +539,8 @@ by an older version (no `env`) is listed, reconciled, waited on and killed uncha
   instant stays) are in their day folder with `log_path` repointed, running and scheduled jobs
   stay, and `status`, `logs` and `list --all` find a job before and after the move
   (`test_history.py`).
-- GIVEN the first call of a new UTC day WHEN day folders older than the bound exist THEN each
-  is deleted whole, a folder exactly at the bound stays, a second call that day does nothing,
+- GIVEN the first call of a new UTC day WHEN settled day folders older than the bound exist THEN each
+  is deleted whole, a folder exactly at the bound or with an unverified record stays, a second call that day does nothing,
   and the bound comes from the registry's own `history_days` (`test_history.py`).
 - GIVEN a flat registry WHEN `proc archive` runs THEN finished records and their files are in
   their day folders, records past the bound are deleted, running and scheduled ones stay, and a
