@@ -1,6 +1,6 @@
-# proc-lib
+# proc-jobs
 
-`proc` — a managed background-process CLI for autonomous agents.
+This repository is `proc-jobs`; the command it installs is `proc`. `proc` is a managed background-process CLI for autonomous agents.
 
 Launch long-running processes (`research run`, test suites, agent runs, smoke
 tests, builds) **detached**, then monitor, tail, wait on, and kill them through
@@ -15,6 +15,30 @@ anything that could itself break the very runs it manages.
 
 Linux (or another `/proc`-filesystem OS) only — the PID-reuse guard reads
 `/proc/<pid>/stat` directly and has no fallback for platforms without it.
+
+## Quickstart
+
+Install from a clean clone (Linux or WSL, Python 3.12 or newer, [uv](https://docs.astral.sh/uv/)):
+
+```bash
+git clone https://github.com/Abrak98/proc-jobs.git
+cd proc-jobs
+uv tool install .
+export PROC_HOME="$(mktemp -d)"    # optional: keep the trial away from ~/.local/state/proc
+```
+
+Start a harmless job, then look at it from separate invocations:
+
+```bash
+proc start --name hello -- sh -c 'echo hello; echo done'
+proc status hello      # first line is the verdict, e.g. `hello: exited rc=0 after 1s`
+proc logs hello        # the job's combined stdout and stderr
+proc wait hello        # prints the verdict; exit code 0 means the job exited rc 0
+echo $?                # 0
+```
+
+`proc rm hello` removes the finished job's record and log. The registry under `$PROC_HOME` persists on disk; a running process does not survive a WSL
+restart or a reboot.
 
 ## Why
 
@@ -35,26 +59,33 @@ runaway job dies on its own even if nothing is watching.
 
 ## Install
 
+`proc` has no runtime dependencies (Python standard library only) and needs Python >= 3.12.
+It is not published on PyPI; install it from a clone of this repository:
+
 ```bash
-uv tool install ~/Projects/proc-lib
+git clone https://github.com/Abrak98/proc-jobs.git
+cd proc-jobs
+uv tool install .
 # or, for development:
-uv tool install --editable ~/Projects/proc-lib
+uv tool install --editable .
 # pipx works too:
-pipx install ~/Projects/proc-lib
+pipx install .
 ```
 
 This installs the `proc` command. State lives under `$PROC_HOME`
 (default `~/.local/state/proc/`).
 
-`proc` needs Python >= 3.12. uv picks a matching interpreter by itself and
-downloads one when none is installed; pass `--python 3.13` to choose it. With
-pipx, an older default interpreter fails with `requires a different Python`;
-pass `--python python3.12` (or newer). A non-editable install is a snapshot of
-the checkout, so pick up a later change with
-`uv tool install --reinstall ~/Projects/proc-lib` (pipx:
-`pipx install --force [--python ...] ~/Projects/proc-lib`). Jobs already
-running keep running across the reinstall, and the registry format is kept
-backward compatible, so the new version lists, waits on and kills them.
+uv picks a matching interpreter by itself and downloads one when none is installed; pass
+`--python 3.13` to choose it. With pipx, an older default interpreter fails with
+`requires a different Python`; pass `--python python3.12` (or newer). A non-editable install
+is a snapshot of the checkout, so pick up a later change with
+`uv tool install --reinstall .` from the clone (pipx: `pipx install --force [--python ...] .`).
+Jobs already running keep running across the reinstall, and the registry format is kept
+readable, but a legacy running job without launch identity cannot be verified or stopped.
+On the original host, use `proc status NAME --confirm-legacy-end` to settle a
+pre-guard record only after the wrapper and every session member have gone.
+This requires a matching PID namespace and wrapper sidecar, never signals a
+process, and refuses pending schedules. It keeps the log and record.
 
 ## Commands
 
@@ -62,17 +93,19 @@ backward compatible, so the new version lists, waits on and kills them.
 | --- | --- |
 | `proc start --name N [--timeout S] [--cwd D] [--env KEY=VAL]... -- CMD...` | Launch `CMD` detached, return immediately. With `--timeout` the OS hard-kills it after `S` seconds (coreutils `timeout`: SIGTERM, then SIGKILL after a 10s grace). `--env` (repeatable) sets a variable for the job; values of `*TOKEN*`/`*PASSWORD*`/`*SECRET*`/`*KEY*` keys are recorded as `***`. |
 | `proc start ... --heavy [--force-concurrent] -- CMD...` | Mark the job RAM-heavy: it refuses to start (exit 2) while another heavy job runs, a lock between cooperating jobs, not a memory limit. `--force-concurrent` skips the check. |
+| `proc start ... [--need-mb MB] [--start-anyway] -- CMD...` | Before starting, compare `MemAvailable` with what the job needs: `--need-mb`, else the largest peak of its last 5 runs of the same name. Too little memory: one line naming both numbers, nothing starts, exit 9. `--start-anyway` starts it regardless; a job with no history and no `--need-mb` is not checked. |
+| `proc start ... --worker claude\|codex --model M [--effort E] -- CMD...` | Run `CMD` as a model worker: read the harness's stdout JSON stream and report its live stats (state, last action, context tokens, tool calls, worktree diff, cost) in `list` and `status`. Requires a `--cwd` inside a linked `git worktree`. See [Model workers](#model-workers). |
 | `proc start --at TIME --name N -- CMD...` | Schedule `CMD` for `TIME` (ISO 8601 with a zone) instead of running it: a registry record with status `scheduled`, no process. A per-minute launcher starts it once. Called from inside a running job with its own `--name`, it sets that job's next run, so a "run or retry later" script exits instead of sleeping. |
 | `proc reschedule N --at TIME` | Move a scheduled job's start; from inside a running job, set its own next run. |
 | `proc launcher status\|install\|uninstall` | The per-minute launcher (systemd user timer, cron fallback); `start --at` installs it when missing. `proc launch-due` is what it runs. |
 | `proc hook status\|install\|uninstall` | Claude Code hook that lets a project's own Bash checks judge the command behind `proc start ... -- CMD` as if `CMD` were the call; `start` registers it in the user's Claude settings once when missing. |
-| `proc list [--json]` (alias `ls`) | Table: `NAME PID STATUS ELAPSED TIMEOUT START CMD`, running jobs first, then scheduled jobs by start time. Reads only the live index, so it costs the same at any registry size, and reconciles liveness on read. `--json`: array of light per-job objects; `--json --full` the whole record of each. |
-| `proc list --running\|--scheduled\|--session ID\|--all\|--exited --since H` | Narrow or widen the listing: one state, the jobs one Claude session started, every record including history (slow on a large registry), or the jobs that ended in the last `H` hours. |
-| `proc status N [--json]` | First line is the verdict (`N: running pid=1234 for 2h13m`, `N: exited rc=0 after 41m5s`, `N: killed (timeout) after 1h0m`), second the log path, then details, including `cost:` for a finished job (CPU time, bytes read and written, peak RSS). `--json`: metadata with `status`/`alive`/`exit_code` first. |
+| `proc list [--json]` (alias `ls`) | Table: `NAME PID STATUS ELAPSED PEAK TIMEOUT START WORKER CMD` (`PEAK`: peak memory of a running job so far, or of a finished one; `WORKER`: the live stat cell of a `--worker` job, `-` otherwise), running jobs first, then scheduled jobs by start time. Reads only the live index, so it costs the same at any registry size, and reconciles liveness on read. `--json`: array of light per-job objects; `--json --full` the whole record of each. |
+| `proc list --running\|--scheduled\|--session ID\|--all\|--exited --since H` | Narrow or widen the listing: one state, the jobs one Claude session started, every record including history (slow on a large registry), or the confirmed exits in the last `H` hours. |
+| `proc status N [--json] [--confirm-legacy-end]` | First line is the verdict (`N: running pid=1234 for 2h13m`, `N: exited rc=0 after 41m5s`, `N: killed (timeout) after 1h0m`), second the log path, then details, including `cost:` for a finished job (CPU time, bytes read and written, peak RSS). `--json`: metadata with `status`/`alive`/`exit_code` first. |
 | `proc logs N [--since TS] [--tail K] [--follow]` | Print the log, the lines after `TS`, last `K` lines, or follow. `--follow` auto-stops on terminal status or a 600s cap — never hangs forever. |
-| `proc wait N [--timeout S]` | Block until terminal and print the verdict line. Exit 0 if it exited rc 0, 5 if it ended any other way, 3 if still running when the cap (default 3600s) hits. |
-| `proc kill N [--force]` | SIGTERM the whole session, 10s grace, then SIGKILL (or immediate SIGKILL with `--force`). Registry-only, PID-reuse-guarded. Exit 8 and no `killed` status when a session member survives SIGKILL. |
-| `proc rm N [--force]` | Remove a terminal job's metadata + log + rc sidecar. Refuses a running job unless `--force` (which kills it first). |
+| `proc wait N [--timeout S]` | Block until terminal and print the verdict line. Exit 0 if it exited rc 0, 5 if it ended any other way, 3 if completion is not confirmed when the cap (default 3600s) hits. |
+| `proc kill N [--force]` | SIGTERM the whole session, 10s grace, then SIGKILL (or immediate SIGKILL with `--force`). Registry-only, PID-reuse-guarded. A verified concurrent end of the same launch succeeds without changing its result. Exit 8 when the stop cannot be confirmed or a member survives SIGKILL. |
+| `proc rm N [--force]` | Remove a terminal job's metadata + log + rc sidecar. Refuses a running job unless `--force` (which kills it first). A record that cannot be read (a 0-byte `.json`/`.schedenv` left by an unclean stop) is removed too, exit 0. |
 | `proc clean [--older-than H]` | Remove terminal jobs (default: older than 24h). |
 | `proc archive` | Move every finished record still in the live folder into its history day folder at once (the daily sweep does it for jobs older than a day; this is the one-time move for an old flat registry). |
 | `proc reindex` | Rebuild the live index and the per-session lists from every record; for use after records were edited or deleted by hand. |
@@ -84,7 +117,7 @@ backward compatible, so the new version lists, waits on and kills them.
 proc start --name research_x --timeout 3600 -- research run --topic "..."
 
 # launch a test suite in a specific project dir
-proc start --name tests_proclib --cwd ~/Projects/proc-lib -- python -m pytest -q
+proc start --name tests_myproject --cwd ~/myproject -- python -m pytest -q
 
 # run something at 13:19 UTC without a process waiting for it
 proc start --name nightly --at 2026-10-23T13:19:00Z -- ./nightly.sh
@@ -108,7 +141,7 @@ proc wait research_x --timeout 7200; proc status research_x | head -2; proc logs
 proc start --name api --env PORT=8080 --env LOG_LEVEL=debug -- python -m api
 
 # stop a wedged job and clean it up
-proc kill tests_proclib && proc rm tests_proclib
+proc kill tests_myproject && proc rm tests_myproject
 
 # sweep finished jobs older than a day
 proc clean --older-than 24
@@ -140,17 +173,67 @@ hooks (from `.claude/settings.json` and `settings.local.json`) on the rest and r
 strictest verdict with their messages; a hook that crashes or times out refuses. Any other
 call passes untouched. The project needs no knowledge of `proc`.
 
+## Model workers
+
+A model worker is an ordinary job whose stdout is a coding agent's own JSON stream. `proc`
+does not run the model itself; it validates the start, tails that stream incrementally, and
+reports what the harness says about itself — no separate record, no poller, no daemon.
+
+```bash
+# Claude Code: the stream flags are required
+proc start --name fix-auth --worker claude --model opus --effort high \
+  --cwd ~/worktrees/fix-auth -- \
+  claude -p --output-format stream-json --verbose --model opus --effort high "$(cat prompt.txt)"
+
+# Codex (and any harness speaking its `exec --json` dialect, a DeepSeek one included)
+proc start --name fix-auth --worker codex --model gpt-5 \
+  --cwd ~/worktrees/fix-auth -- codex exec --json --cd ~/worktrees/fix-auth "$(cat prompt.txt)"
+```
+
+`--cwd` must be a linked worktree (`git worktree add`), never the main checkout, so the diff
+`proc` reports is the worker's own. A start is refused (exit 2, one line) when the stream
+flags are missing, `--model` disagrees with the argv's `--model`, an argv element carries the
+value of a secret environment variable or a token-shaped string (the value is never printed),
+the cwd is not a linked worktree, or `--at` is given. The prompt should reach the harness
+through stdin, not argv, when it can carry a secret.
+
+`proc list` shows a `WORKER` cell, and `proc status` the full block:
+
+```
+  worker: claude opus effort=high binary=claude
+  worktree: /home/me/worktrees/fix-auth (diff base 0123456789ab)
+  state: active, last output 3s ago
+  last action: Edit: app.py (2s ago)
+  context: 41234 tokens; tool calls 17 (Bash 8, Read 5, Edit 4)
+  diff: 3 files +42 -7
+  cost: $0.42
+```
+
+The state word is `active` (output younger than 120 s), `busy` (older output but the
+session's CPU grew since the previous read), `quiet` (older output, no CPU growth, younger
+than 600 s), `stalled` (no output and no CPU growth for 600 s or more) or `ended` (the job is
+terminal; the view is frozen once the stream has been read to its end). Context tokens and
+cost are what the harness reports:
+Claude's stream carries both, Codex's `exec --json` reports turn totals only, so its context
+is `-` and its cost is `-`. The diff counts committed-since-base, uncommitted and untracked
+changes of the worktree; a diff that cannot be read shows `- (<reason>)` and keeps the last
+counts. `proc status --json` and `proc list --json` carry the same values in a `worker` object.
+
 ## Safety model
 
 The guarantees that make `proc` safe to grant a blanket allow-list entry:
 
 - **Registry-only signaling.** `kill`/`rm`/`clean` act only on jobs recorded in
   `$PROC_HOME`. There is no `--pid` flag; a raw PID can never be passed in.
-- **PID-reuse guard.** Before signaling, the stored `pid_starttime` (field 22 of
-  `/proc/<pid>/stat`) is compared with the live process's current starttime. On
-  mismatch — or when the starttime was never captured, or the process is a
-  zombie — the job is reconciled to terminal and **nothing is signaled**, so a
-  recycled PID belonging to an unrelated process is never killed.
+- **Session ownership.** `proc` checks the launch's boot, PID namespace and inherited
+  guard, then signals through pidfds. A recycled PID or an unverified view cannot
+  close a running record, cancel its pending run or signal a replacement session.
+  A stored terminal status and a wrapper exit code do not confirm that the session
+  ended. Unverified records with a PID and any pending runs are retained.
+  JSON reports unknown liveness as `null`. Legacy running records without launch
+  identity are not stopped automatically; after the wrapper exits, descendants that
+  closed the inherited guard cannot be verified. A closure that lacks end evidence
+  is not treated as terminal for wait, removal or archiving.
 - **Session-scoped termination.** Jobs run as a session leader
   (`start_new_session`); `kill` signals every member of the session, repeatedly
   during the drain, so `timeout`'s nested process group and any late-forked
@@ -176,6 +259,7 @@ Small on purpose (see [VISION.md](VISION.md)):
 - **It does not model work.** No dependencies between jobs, no retry policy: a job retries by
   scheduling its own next run (`proc reschedule`). Workflow, attempts and results belong to the
   layer above, which uses `proc` as its execution backend.
+- **A job runs while its session does.** `status`, `wait` and `list` report it running while any process of its session lives, even after the top process exited; the exit is recorded only when the whole tree is gone.
 - **It does not reach a process that left the session.** A descendant that calls `setsid()` is
   outside the job's session and `kill` does not signal it.
 - **Scheduled starts are accurate to about a minute**, since the launcher runs once a minute.
@@ -193,16 +277,18 @@ process is now reconciled to `exited` with its real exit code recovered from the
 ```
 $PROC_HOME/                # default ~/.local/state/proc/
   .lock                    # flock target for registry serialization
-  .live-index              # running and scheduled jobs only; what `list` and `launch-due` read
+  .live-index              # running and scheduled jobs; running entries carry a record digest
   sessions/<session-id>    # names of the jobs one Claude session started (`list --session`)
   <name>.json              # job metadata
   <name>.log               # combined stdout + stderr
   <name>.rc                # exit code and cost the wrapper recorded
   <name>.rss               # peak RSS, transient: folded into .rc when the job ends
+  <name>.worker            # a model worker's parsed stream state and its frozen final view
+  peaks/<name>.json        # last 5 peak RSS figures (kB) of a job name; survives `rm`; what the memory check reads
   <name>.schedenv          # 0600: environment a scheduled run starts with (until it starts)
   history/.swept           # UTC day of the last daily sweep
-  history/<YYYY-MM-DD>/    # finished jobs (record, log, .rc), by UTC day of their end;
-                           #   whole folders older than 14 days are deleted
+  history/<YYYY-MM-DD>/    # finished jobs (record, log, .rc, .worker), by UTC day of their end;
+                           #   settled folders older than 14 days are deleted
   logs/<module>.log        # the engine's own diagnostic log, one file per module (rotated)
   logs/common.log          # the same lines of every module together (rotated)
   cost/<YYYY-MM-DD>.jsonl  # one line per `launch-due` pass: its own CPU, I/O and lock time
@@ -219,7 +305,7 @@ All timestamps are UTC.
 ## Development
 
 ```bash
-cd ~/Projects/proc-lib
+git clone https://github.com/Abrak98/proc-jobs.git && cd proc-jobs
 uv sync                    # .venv with the dev group (pytest, ruff), pinned by uv.lock
 uv run pytest -q           # full suite, runs in seconds
 uv run ruff check src/ tests/

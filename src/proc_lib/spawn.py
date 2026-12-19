@@ -13,10 +13,12 @@ import json
 import os
 import re
 import shlex
+import sys
+import uuid
 from pathlib import Path
 
 from proc_lib.corelink import core
-from proc_lib.procfs import capture_starttime
+from proc_lib.procfs import boot_id, capture_starttime, launch_guard_name, pid_namespace
 from proc_lib.registry import (
     ENV_JOB_NAME,
     ENV_OWNER_PROJECT,
@@ -29,12 +31,14 @@ from proc_lib.registry import (
     rc_path,
     rss_path,
     schedenv_path,
+    write_durably,
 )
 
 __all__ = [
     "LaunchError",
     "drop_schedenv",
     "gnu_time",
+    "is_secret_key",
     "masked_env",
     "owner_from_env",
     "parse_env",
@@ -49,6 +53,17 @@ __all__ = [
 
 
 TIMEOUT_BIN = "/usr/bin/timeout"
+SCOPE_BUS_KEYS = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+SCOPE_BOOTSTRAP = """\
+import json
+import os
+import sys
+
+argv, env = json.load(sys.stdin)
+with open(os.devnull, "rb") as null:
+    os.dup2(null.fileno(), 0)
+os.execvpe(argv[0], argv, env)
+"""
 
 
 SECRET_KEY_MARKERS = ("TOKEN", "PASSWORD", "SECRET", "KEY")
@@ -72,7 +87,7 @@ def gnu_time() -> str | None:
     return path if "GNU" in (out.stdout + out.stderr) else None
 
 
-def _is_secret_key(key: str) -> bool:
+def is_secret_key(key: str) -> bool:
     upper = key.upper()
     return any(marker in upper for marker in SECRET_KEY_MARKERS)
 
@@ -90,7 +105,7 @@ def parse_env(pairs: list[str]) -> dict[str, str]:
 
 
 def masked_env(job_env: dict[str, str]) -> dict[str, str]:
-    return {k: (MASKED_VALUE if _is_secret_key(k) else v) for k, v in job_env.items()}
+    return {k: (MASKED_VALUE if is_secret_key(k) else v) for k, v in job_env.items()}
 
 
 def owner_from_env() -> dict[str, str]:
@@ -105,12 +120,7 @@ class LaunchError(Exception): ...
 
 
 def write_schedenv(name: str, env: dict[str, str]) -> None:
-    path = schedenv_path(name)
-    tmp = path.with_suffix(".schedenv.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(env, fh)
-    os.replace(tmp, path)
+    write_durably(schedenv_path(name), json.dumps(env), mode=0o600)
 
 
 def read_schedenv(name: str) -> dict[str, str]:
@@ -118,7 +128,9 @@ def read_schedenv(name: str) -> dict[str, str]:
         with open(schedenv_path(name)) as fh:
             return json.load(fh)
     except (OSError, json.JSONDecodeError) as e:
-        raise LaunchError(f"scheduled environment of '{name}' is unreadable: {e}") from e
+        raise LaunchError(
+            f"scheduled environment of '{name}' ({schedenv_path(name)}) is unreadable: {e}"
+        ) from e
 
 
 def drop_schedenv(name: str) -> None:
@@ -126,8 +138,10 @@ def drop_schedenv(name: str) -> None:
         schedenv_path(name).unlink()
 
 
-def run_spec(cmd, cwd, timeout, env, heavy, force_concurrent, at_ts) -> dict:
-    return {
+def run_spec(
+    cmd, cwd, timeout, env, heavy, force_concurrent, at_ts, need_mb=None, start_anyway=False
+) -> dict:
+    spec = {
         "cmd": list(cmd),
         "cwd": cwd,
         "timeout": timeout,
@@ -137,6 +151,11 @@ def run_spec(cmd, cwd, timeout, env, heavy, force_concurrent, at_ts) -> dict:
         "scheduled_ts": at_ts,
         "scheduled_iso": iso_utc(at_ts),
     }
+    if need_mb is not None:
+        spec["need_mb"] = need_mb
+    if start_anyway:
+        spec["start_anyway"] = True
+    return spec
 
 
 def set_next_run(meta: dict, spec: dict, full_env: dict[str, str]) -> None:
@@ -144,16 +163,21 @@ def set_next_run(meta: dict, spec: dict, full_env: dict[str, str]) -> None:
     write_schedenv(meta["name"], full_env)
 
 
-def _scope_works() -> bool:
+def _scope_environment() -> dict[str, str]:
+    return {key: os.environ[key] for key in SCOPE_BUS_KEYS if key in os.environ}
+
+
+def _scope_works(executable: str, env: dict[str, str]) -> bool:
     if core.SCOPE_OK is None:
         import subprocess
 
         try:
             r = subprocess.run(
-                ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+                [executable, "--user", "--scope", "--quiet", "--collect", "--", "/bin/true"],
                 capture_output=True,
                 timeout=10,
                 check=False,
+                env=env,
             )
             core.SCOPE_OK = r.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
@@ -161,16 +185,20 @@ def _scope_works() -> bool:
     return core.SCOPE_OK
 
 
-def scope_prefix(name: str) -> list[str]:
+def scope_prefix(name: str, *, env: dict[str, str] | None = None) -> list[str]:
     import shutil
 
-    if not os.environ.get("INVOCATION_ID") or not shutil.which("systemd-run"):
+    if not os.environ.get("INVOCATION_ID"):
         return []
-    if not _scope_works():
+    executable = shutil.which("systemd-run")
+    if not executable:
+        return []
+    executable = str(Path(executable).absolute())
+    if not _scope_works(executable, _scope_environment() if env is None else env):
         return []
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80]
     unit = f"proc-job-{safe}-{int(core.now() * 1000)}"
-    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--"]
+    return [executable, "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--"]
 
 
 def wrapper_script(
@@ -211,6 +239,7 @@ def wrapper_script(
 def spawn_job(name, cmd, cwd, timeout, heavy, full_env, recorded_env, scope=False) -> dict:
     import shutil
     import subprocess
+    import tempfile
 
     from proc_lib import heavy_job_lock
 
@@ -229,20 +258,41 @@ def spawn_job(name, cmd, cwd, timeout, heavy, full_env, recorded_env, scope=Fals
     with contextlib.suppress(FileNotFoundError):
         rssp.unlink()
     script = wrapper_script(quoted, rcp, core.gnu_time(), rssp)
-    argv = [*(scope_prefix(name) if scope else []), "bash", "-c", script]
+    argv = ["bash", "-c", script]
+    env = full_env | {ENV_JOB_NAME: name}
+    transport_env = _scope_environment() if scope else {}
+    prefix = scope_prefix(name, env=transport_env) if scope else []
 
+    launch_id = uuid.uuid4().hex
+    started_in = pid_namespace()
+    started_boot = boot_id()
     logp = log_path(name)
     logf = open(logp, "ab")  # noqa: SIM115
     try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            stdout=logf,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=full_env | {ENV_JOB_NAME: name},
-        )
+        with contextlib.ExitStack() as handoff:
+            guard = os.memfd_create(launch_guard_name(launch_id))
+            handoff.callback(os.close, guard)
+            guard_stat = os.fstat(guard)
+            stdin = subprocess.DEVNULL
+            if prefix:
+                payload = handoff.enter_context(
+                    tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=core.BASE)
+                )
+                json.dump((argv, env), payload)
+                payload.seek(0)
+                stdin = payload.fileno()
+                argv = [*prefix, sys.executable, "-I", "-S", "-c", SCOPE_BOOTSTRAP]
+                env = transport_env
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                stdin=stdin,
+                start_new_session=True,
+                pass_fds=(guard,),
+                env=env,
+            )
     except FileNotFoundError:
         raise LaunchError(f"command not found: {argv[0]} (or cwd missing: {cwd})") from None
     except OSError as e:
@@ -269,6 +319,10 @@ def spawn_job(name, cmd, cwd, timeout, heavy, full_env, recorded_env, scope=Fals
         "start_ts": ts,
         "start_iso": iso_utc(ts),
         "pid_starttime": starttime,
+        "pid_ns": started_in,
+        "boot_id": started_boot,
+        "launch_id": launch_id,
+        "launch_guard": [guard, guard_stat.st_dev, guard_stat.st_ino],
         "timeout": timeout,
         "env": recorded_env,
         "status": RUNNING,

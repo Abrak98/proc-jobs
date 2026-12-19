@@ -11,7 +11,7 @@ that starts from one clean commit; the private history is never pushed to it.
 
 1. The change is made, tested and merged into the private main branch as usual.
 2. `scripts/export_public.sh <public clone>` puts the whole current tree, minus the paths of
-   `.transfer-private` (the transfer's own tooling), into one commit on a new `sync-<sha>` branch of
+   `.transfer-private` (the transfer's own tooling and the frozen origin drafts), into one commit on a new `sync-<sha>` branch of
    the public clone, authored with the maintainer's GitHub no-reply address, pushes the branch and
    opens a pull request. The weekly transfer does this only after the maintainer reviewed the same
    commit in a private pull request and said yes.

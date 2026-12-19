@@ -33,6 +33,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,\d+)? @@")
+GIT_REPO_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+)
 
 
 @dataclass(frozen=True)
@@ -54,12 +63,7 @@ def parse_denylist(text: str) -> list[re.Pattern[str]]:
 
 
 def _git(repo: Path, *args: str) -> str:
-    # A git hook exports GIT_DIR and GIT_INDEX_FILE, which would override `-C repo`.
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
-    }
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
     done = subprocess.run(
         ["git", "-C", str(repo), *args],
         env=env,

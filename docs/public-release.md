@@ -15,8 +15,10 @@ a guard that refuses a bad change before it is public.
 ## What stays private, and where the review happens
 
 The transfer's own tooling (`scripts/public_transfer.py`, `scripts/export_public.sh`, its test)
-and the list that names it, `.transfer-private`, are deleted from the staged tree: they exist only
-in the private repository. The rule is that file, and nothing else; the audit has no exception list.
+and the list that names it, `.transfer-private`, are deleted from the staged tree, and so is
+`specs/drafts/`: the frozen origin drafts quote the private request that began each spec and are
+never edited, so they exist only in the private repository. The rule is that file, and
+nothing else; the audit has no exception list.
 
 The maintainer reviews a transfer as a draft pull request inside the private repository, from
 `transfer-<tree>` into the branch `public-mirror`, which holds exactly the public main tip. The

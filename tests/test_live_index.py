@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import io
 import json
 import os
 import subprocess
@@ -16,7 +17,7 @@ import pytest
 
 from proc_lib import cli, commands, core, cost, procfs, registry, spawn
 
-from .conftest import ns, start, wait_terminal
+from .conftest import ns, start, terminate_job_tree, wait_terminal
 
 T0 = 1_800_000_000.0
 
@@ -193,7 +194,7 @@ def test_launch_due_finalises_a_job_that_died_and_removes_it_from_the_index(cloc
     start("died", "bash", "-c", "exit 0")
     m = registry.load_record("died")
     end = time.time() + 5
-    while procfs.is_alive(m["pid"], m["pid_starttime"]) and time.time() < end:
+    while procfs.job_alive(m) is not False and time.time() < end:
         time.sleep(0.02)
     assert registry.load_record("died")["status"] == registry.RUNNING
     assert "died" in index_jobs()
@@ -205,13 +206,10 @@ def test_launch_due_finalises_a_job_that_died_and_removes_it_from_the_index(cloc
 def test_launch_due_rearms_a_job_that_asked_for_a_next_run_and_ended(clock, monkeypatch):
     start("loop", "bash", "-c", "sleep 30")
     monkeypatch.setenv(registry.ENV_JOB_NAME, "loop")
+    monkeypatch.setattr(os, "getsid", lambda _pid: registry.load_record("loop")["pid"])
     assert start("loop", "echo", "again", at=iso(T0 + 600)) == 0
     assert index_jobs()["loop"]["nxt"] is True
-    procfs.signal_session(registry.load_record("loop")["pid"], 15)
-    m = registry.load_record("loop")
-    end = time.time() + 5
-    while procfs.is_alive(m["pid"], m["pid_starttime"]) and time.time() < end:
-        time.sleep(0.02)
+    terminate_job_tree("loop")
     commands.cmd_launch_due(ns())
     assert registry.load_record("loop")["status"] == registry.SCHEDULED
     assert index_jobs()["loop"] == {"status": registry.SCHEDULED, "scheduled_ts": T0 + 600}
@@ -226,6 +224,8 @@ def test_launch_due_does_not_signal_a_reused_pid(clock, monkeypatch):
             "status": registry.RUNNING,
             "pid": os.getpid(),
             "pid_starttime": 1,
+            "pid_ns": procfs.pid_namespace(),
+            "boot_id": procfs.boot_id(),
             "log_path": str(core.BASE / "reused.log"),
         }
     )
@@ -283,16 +283,45 @@ def test_list_filters(clock, capsys, monkeypatch):
     commands.cmd_kill(ns(name="alive", force=True))
 
 
-def test_list_finalises_a_dead_running_job_and_hides_it(capsys):
-    start("quick", "bash", "-c", "exit 0")
-    m = registry.load_record("quick")
-    end = time.time() + 5
-    while procfs.is_alive(m["pid"], m["pid_starttime"]) and time.time() < end:
-        time.sleep(0.02)
-    capsys.readouterr()
-    commands.cmd_list(ns(json=True))
+def test_list_finalises_a_dead_running_job_and_hides_it(capsys, monkeypatch):
+    meta = {
+        "name": "quick",
+        "status": registry.RUNNING,
+        "pid": 401,
+        "pid_starttime": 100,
+        "pid_ns": procfs.pid_namespace(),
+        "boot_id": procfs.boot_id(),
+        "launch_id": "quick-run",
+    }
+    registry.save_record(meta)
+    registry.rc_path("quick").write_text("0\n")
+    read = builtins.open
+    scans = []
+
+    def scan(sid):
+        scans.append(sid)
+        return [] if len(scans) == 1 else [(402, 200)]
+
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda path, *args, **kwargs: (
+            io.StringIO("processes 100\n") if path == "/proc/stat" else read(path, *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(procfs, "read_member", lambda _pid: None)
+    monkeypatch.setattr(core, "session_scan", scan)
+    assert commands.cmd_list(ns(json=True)) == 0
     assert names(capsys) == []
-    assert registry.load_record("quick")["status"] == registry.EXITED
+    assert scans == [401]
+    assert registry.load_record("quick") == {
+        **meta,
+        "status": registry.EXITED,
+        "session_ended": True,
+        "end_ts": pytest.approx(core.now(), abs=1),
+        "exit_code": 0,
+    }
+    assert "quick" not in registry.live_index()
 
 
 def records_opened(opened) -> list[str]:
@@ -334,7 +363,7 @@ def test_list_json_carries_only_what_a_caller_filters_and_shows(clock, monkeypat
     commands.cmd_list(ns(json=True))
     rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)}
     keys = {"name", "status", "alive", "exit_code", "pid", "pid_starttime", "owner"}
-    assert set(rows["alive"]) == keys | {"start_ts", "elapsed_s"}
+    assert set(rows["alive"]) == keys | {"start_ts", "elapsed_s", "peak_rss_kb"}
     assert set(rows["sched"]) == keys | {"start_ts", "elapsed_s", "scheduled_ts"}
     assert rows["alive"]["owner"] == {"session": "sess-a"}
     assert rows["alive"]["pid"] == registry.load_record("alive")["pid"]
@@ -476,7 +505,7 @@ def test_scope_prefix_only_inside_a_systemd_unit(monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
     monkeypatch.setattr(core, "SCOPE_OK", True)
     prefix = spawn.scope_prefix("we ird/name")
-    assert prefix[:4] == ["systemd-run", "--user", "--scope", "--quiet"]
+    assert prefix[:4] == ["/usr/bin/systemd-run", "--user", "--scope", "--quiet"]
     assert prefix[-1] == "--" and "--collect" in prefix
     unit = next(p for p in prefix if p.startswith("--unit="))
     assert unit.startswith("--unit=proc-job-we_ird_name-") and "/" not in unit
@@ -499,7 +528,7 @@ def test_no_scope_when_systemd_run_cannot_start_one(monkeypatch):
     assert spawn.scope_prefix("j") == []
     assert spawn.scope_prefix("k") == []
     assert len(calls) == 1
-    assert calls[0][:3] == ["systemd-run", "--user", "--scope"]
+    assert calls[0][:3] == ["/usr/bin/systemd-run", "--user", "--scope"]
 
 
 def test_stale_index_entries_are_dropped_by_reconcile_and_by_a_launch_pass(clock):
@@ -658,3 +687,21 @@ def test_clean_leaves_a_job_still_marked_running(monkeypatch):
     commands.cmd_clean(ns(older_than=1))
     assert registry.load_record("busy") is not None
     commands.cmd_kill(ns(name="busy", force=True))
+
+
+def test_launch_due_repairs_index_left_running_over_a_scheduled_record(clock, monkeypatch):
+    start("interrupted", "true", at=iso(T0 + 3600))
+    meta = registry.load_record("interrupted")
+    premature = {
+        **meta,
+        "status": registry.RUNNING,
+        "pid": 2_000_000_000,
+        "pid_ns": procfs.pid_namespace(),
+        "boot_id": procfs.boot_id(),
+    }
+    monkeypatch.setattr(core, "session_scan", lambda _sid: [])
+    registry.with_lock(lambda: registry.index_set("interrupted", registry.live_entry(premature)))
+    assert commands.cmd_launch_due(ns()) == 0
+    assert registry.load_record("interrupted") == meta
+    assert registry.live_index()["interrupted"]["status"] == registry.SCHEDULED
+    assert registry.schedenv_path("interrupted").exists()

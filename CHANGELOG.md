@@ -7,8 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Registry and scheduled-environment writes go through `registry.write_durably` (temp file,
+  flush, fsync, replace, folder fsync), so an unclean stop (WSL or host power loss) can no
+  longer leave a 0-byte `<name>.json` or `<name>.schedenv`. A record already unreadable on disk
+  is reported once per process by `proc status` / `proc list` with its path instead of being
+  silently skipped.
+
+- `proc rm` removes a job whose record is unreadable (a 0-byte `<name>.json`/`<name>.schedenv`
+  from an unclean stop): the path is reported once on stderr, the files are removed and the
+  exit is 0, instead of answering "no such job"; nothing is signaled.
+
+- The test suite runs every git subprocess without the `GIT_DIR`-family variables a git hook exports, and the session
+  fails (after restoring them) when `core.bare`, `core.worktree` or `core.hooksPath` of the repository changed during
+  the run; `scripts/denylist_check.py` now strips all seven repository variables, not three.
+- A `proc` call made from a PID namespace of its own (a sandboxed command) no longer closes a job it
+  cannot see: the job record stores the namespace it was started in (`pid_ns`), and a reconcile from
+  another one leaves the record unchanged and prints one line to stderr; `proc kill` from there
+  exits 8 and signals nothing. A job already recorded `exited` with no exit code and no `.rc` while
+  its process lives is restored to `running` by the next `status`, `wait`, `start` or `kill` of it
+  from a view that sees it. A job recorded before this change has no `pid_ns` and is reconciled as before.
+- A job is reported running while any process of its session lives, not only its top process: a wrapper
+  that exited or was reparented no longer records an exit (and a finished-looking job) while its
+  descendants keep running; `proc kill` ends the whole tree.
+
 ### Added
 
+- `proc start --worker claude|codex --model M [--effort E]` runs a model agent as a normal job and
+  reports its live stats: state (`active`/`busy`/`quiet`/`stalled`/`ended`), last action, context
+  tokens, tool calls by tool, the worktree's `+added/-removed` lines in N files, and the cost the
+  harness reports. The stream is parsed lazily on read from the job's log, with the state cached in
+  `<name>.worker`; `list` gains a `WORKER` column and `list --json` / `status --json` a `worker`
+  object. A start is refused (exit 2) unless the cwd is a linked git worktree, the harness's stream
+  flags are present, `--model` matches the argv, and no argv element carries a secret value. The
+  Claude Code hook's `proc start` option tables know `--worker`, `--model` and `--effort`.
+- `proc start` compares `MemAvailable` with what the job is expected to need (`--need-mb`, else the
+  largest peak of its last 5 runs of the same name, kept in `$PROC_HOME/peaks/`) and refuses with one
+  line naming both numbers and exit 9 when it does not fit; `--start-anyway` skips the check, and a
+  scheduled job that does not fit is deferred. `proc list` gains a `PEAK` column (`peak_rss_kb` in
+  `--json`).
 - `proc list --exited --since HOURS` (with `--json`) lists the jobs that ended in that window,
   reading the live folder and only the history day folders it covers.
 - `proc archive` moves every finished record still in the live folder into the history folders.
@@ -60,6 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   install`, or any `start --at`, upgrades an installed unit in place).
 - `proc wait`, `proc status` and `proc logs` read the one record without the registry lock.
 - `proc clean` scans without the registry lock and holds it only per removal.
+
+### Fixed
+
+- A `/proc/<pid>/stat` read that fails for a reason other than a missing process (no free file
+  descriptor, no memory) is no longer read as "process gone": it raises, so `reconcile` never
+  marks a running job exited because it could not look at it.
 
 ### Added
 

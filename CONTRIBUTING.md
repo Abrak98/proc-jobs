@@ -1,4 +1,4 @@
-# Contributing to proc-lib
+# Contributing to proc-jobs
 
 ## Setup
 

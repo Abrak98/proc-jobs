@@ -4,6 +4,7 @@ with its real exit code, never be mislabeled 'lost' (which discarded .rc)."""
 
 from __future__ import annotations
 
+import signal
 import time
 
 from proc_lib import commands, core, procfs, registry
@@ -19,7 +20,7 @@ def _wait_process_gone_without_reconcile(name, deadline_s=5.0):
     rc_path = core.BASE / f"{name}.rc"
     end = time.time() + deadline_s
     while time.time() < end:
-        gone = not procfs.is_alive(m.get("pid"), m.get("pid_starttime"))
+        gone = not procfs.job_alive(m)
         if gone and rc_path.exists() and rc_path.read_text().strip():
             return
         time.sleep(0.03)
@@ -60,20 +61,30 @@ def test_force_kill_running_job():
     assert rc == 0
     m = registry.load_record("fk")
     assert m["status"] == "killed"
-    assert not procfs.session_alive(m["pid"])
+    assert not procfs.job_alive(m)
 
 
 def test_sigterm_escalates_to_sigkill_on_term_ignoring_process(monkeypatch):
     """A process that traps & ignores SIGTERM must still die: SIGTERM, short
     grace, then SIGKILL of the whole session."""
     monkeypatch.setattr(core, "KILL_GRACE_SECONDS", 1.0)
-    start("stubborn", "bash", "-c", "trap '' TERM; while true; do sleep 0.05; done")
+    signals = []
+
+    def record_signal(meta, sig):
+        count = procfs.signal_session(meta, sig)
+        if count:
+            signals.append(sig)
+        return count
+
+    monkeypatch.setattr(core, "signal_session", record_signal)
+    start("stubborn", "bash", "-c", "trap '' TERM; exec sleep 30")
     time.sleep(0.3)
     m = registry.load_record("stubborn")
-    assert procfs.session_alive(m["pid"])
+    assert procfs.job_alive(m)
     rc = commands.cmd_kill(ns(name="stubborn", force=False))
     assert rc == 0
-    assert not procfs.session_alive(m["pid"])
+    assert not procfs.job_alive(m)
+    assert signals[0] == signal.SIGTERM and signals[-1] == signal.SIGKILL
     assert registry.load_record("stubborn")["status"] == "killed"
 
 
@@ -98,7 +109,7 @@ def test_kill_with_surviving_member_is_not_recorded_killed(monkeypatch, capsys):
     assert commands.cmd_kill(ns(name="immortal", force=True)) == 0
     cur = registry.load_record("immortal")
     assert cur["status"] == "killed" and "kill_survivors" not in cur
-    assert not procfs.session_alive(m["pid"])
+    assert not procfs.job_alive(m)
 
 
 def test_rm_running_job_refused():
@@ -126,7 +137,7 @@ def test_rm_force_kills_then_removes():
     rc = commands.cmd_rm(ns(name="fr", force=True))
     assert rc == 0
     assert registry.load_record("fr") is None
-    assert not procfs.session_alive(m["pid"])
+    assert not procfs.job_alive(m)
 
 
 def test_rm_unknown_job_is_notfound():

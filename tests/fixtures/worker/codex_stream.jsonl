@@ -1,0 +1,13 @@
+{"type":"thread.started","thread_id":"th-1"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"ls"}}
+{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls"}}
+{"type":"item.started","item":{"id":"i2","type":"command_execution","command":"pytest -q"}}
+{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"pytest -q"}}
+{"type":"item.started","item":{"id":"i3","type":"file_change","changes":[{"path":"src/a.py","kind":"update"},{"path":"src/b.py","kind":"add"}]}}
+{"type":"item.completed","item":{"id":"i3","type":"file_change","changes":[{"path":"src/a.py","kind":"update"},{"path":"src/b.py","kind":"add"}]}}
+{"type":"item.started","item":{"id":"i4","type":"collab_tool_call","tool":"wait"}}
+{"type":"item.completed","item":{"id":"i4","type":"collab_tool_call","tool":"wait"}}
+{"type":"item.completed","item":{"id":"i5","type":"agent_message","text":"done"}}
+{"type":"item.completed","item":{"id":"i6","type":"reasoning","text":"thinking"}}
+{"type":"turn.completed","usage":{"input_tokens":1234,"cached_input_tokens":1000,"output_tokens":56,"reasoning_output_tokens":10}}

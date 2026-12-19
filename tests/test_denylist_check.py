@@ -108,6 +108,33 @@ def test_cli_exit_codes_and_masking(repo, tmp_path, capsys, monkeypatch):
     assert dc.main(clean) == 0
 
 
+def test_git_env_removes_every_repository_variable(repo, monkeypatch):
+    leaked = (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    )
+    for name in leaked:
+        monkeypatch.setenv(name, "/tmp/leaked")
+    seen = []
+    real_run = dc.subprocess.run
+
+    def spy(cmd, **kw):
+        seen.append(kw.get("env"))
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(dc.subprocess, "run", spy)
+    dc.scan(repo, ["HEAD~2"], dc.parse_denylist(DENY))
+    assert seen
+    for env in seen:
+        assert not set(leaked) & set(env)
+        assert "PATH" in env
+
+
 def test_missing_or_empty_denylist_fails_closed(repo, tmp_path, monkeypatch):
     empty = tmp_path / "empty.txt"
     empty.write_text("# only a comment\n")

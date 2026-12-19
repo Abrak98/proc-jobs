@@ -9,14 +9,17 @@ import sys
 import threading
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
-from proc_lib import cli, commands, core, procfs, registry, render
+from proc_lib import cli, commands, core, procfs, registry, render, spawn
 
-from .conftest import ns, start, wait_terminal
+from .conftest import ns, start, terminate_job_tree, wait_terminal
 
 T0 = 1_800_000_000.0
+BUS = "DBUS_SESSION_BUS_ADDRESS"
+RUNTIME = "XDG_RUNTIME_DIR"
 
 
 def iso(ts: float) -> str:
@@ -159,11 +162,11 @@ def test_reschedule_unknown_and_terminal_jobs(clock):
 def test_running_job_reschedules_itself_via_start_at(clock, monkeypatch, tmp_path):
     start("loop", "bash", "-c", "sleep 30")
     monkeypatch.setenv(registry.ENV_JOB_NAME, "loop")
+    monkeypatch.setattr(os, "getsid", lambda _pid: registry.load_record("loop")["pid"])
     assert start("loop", "echo", "next", at=iso(T0 + 600), env=["K=v"]) == 0
     assert registry.load_record("loop")["status"] == registry.RUNNING
     assert registry.load_record("loop")["next_run"]["at_ts"] == T0 + 600
-    pid_sid = registry.load_record("loop")["pid"]
-    procfs.signal_session(pid_sid, 15)
+    terminate_job_tree("loop")
     deadline_state = wait_scheduled("loop")
     assert deadline_state["cmd"] == ["echo", "next"]
     assert deadline_state["scheduled_ts"] == T0 + 600
@@ -186,6 +189,7 @@ def wait_scheduled(name, deadline_s=10.0):
 def test_reschedule_command_from_inside_reuses_command_and_env(clock, monkeypatch):
     start("again", "bash", "-c", "sleep 30", env=["TOKEN_X=secret"])
     monkeypatch.setenv(registry.ENV_JOB_NAME, "again")
+    monkeypatch.setattr(os, "getsid", lambda _pid: registry.load_record("again")["pid"])
     monkeypatch.setenv("TOKEN_X", "secret")
     assert commands.cmd_reschedule(ns(name="again", at=iso(T0 + 900))) == 0
     m = registry.load_record("again")
@@ -200,7 +204,7 @@ def test_reschedule_command_from_inside_reuses_command_and_env(clock, monkeypatc
 
 def test_running_job_cannot_be_rescheduled_by_an_outsider(clock, monkeypatch):
     start("mine", "bash", "-c", "sleep 30")
-    monkeypatch.delenv(registry.ENV_JOB_NAME, raising=False)
+    monkeypatch.setenv(registry.ENV_JOB_NAME, "mine")
     assert commands.cmd_reschedule(ns(name="mine", at=iso(T0 + 60))) == registry.EXIT_USAGE
     assert start("mine", "true", at=iso(T0 + 60)) == registry.EXIT_USAGE
     commands.cmd_kill(ns(name="mine", force=True))
@@ -223,6 +227,184 @@ def test_scheduled_env_reaches_the_job_unmasked_but_registry_masks_it(clock, tmp
     wait_terminal("envj")
     assert out.read_text().strip() == "s3"
     assert not registry.schedenv_path("envj").exists()
+
+
+@pytest.fixture
+def scope_transport(monkeypatch, tmp_path):
+    calls = tmp_path / "scope-calls"
+    fail = tmp_path / "scope-failure"
+    helper = tmp_path / "systemd-run"
+    helper.write_text(
+        f"#!{sys.executable} -I\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[sys.argv.index('--') + 1:]\n"
+        "probe = argv == ['/bin/true']\n"
+        "stat = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()\n"
+        f"with open({str(calls)!r}, 'a') as log:\n"
+        "    stdin = os.readlink('/proc/self/fd/0')\n"
+        "    record = [probe, os.getpid(), int(stat[19]), sys.argv[1:], stdin]\n"
+        "    log.write(json.dumps(record) + '\\n')\n"
+        f"if os.getenv({BUS!r}) != 'unix:path=/synthetic-launcher/bus':\n"
+        "    sys.exit('user bus unavailable')\n"
+        f"if os.getenv({RUNTIME!r}) != '/synthetic-launcher' or 'LAUNCHER_TOKEN' in os.environ:\n"
+        "    sys.exit('unexpected scope transport environment')\n"
+        f"if not probe and Path({str(fail)!r}).exists():\n"
+        "    sys.exit('scope start rejected')\n"
+        "os.execv(argv[0], argv)\n"
+    )
+    helper.chmod(0o700)
+    monkeypatch.setattr(core, "SCOPE_OK", None)
+    monkeypatch.setattr(os, "environ", {"PATH": f"{tmp_path}:/usr/bin:/bin"})
+    return calls, fail
+
+
+def test_scope_keeps_each_saved_context_and_launch_identity(clock, scope_transport, tmp_path):
+    calls, _ = scope_transport
+    cases = {
+        "missing": {},
+        "runtime-only": {RUNTIME: "/synthetic-caller"},
+        "address-only": {BUS: "unix:path=/synthetic-caller/bus"},
+        "explicit": {BUS: "unix:path=/synthetic-explicit/bus", RUNTIME: "/synthetic-explicit"},
+        "empty": {BUS: "", RUNTIME: ""},
+    }
+    for name, context in cases.items():
+        out = tmp_path / name
+        exit_code = 23 if name == "explicit" else 0
+        payload = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "links = {p: str(p.readlink()) for p in Path('/proc/self/fd').iterdir() "
+            "if p.is_symlink()}\n"
+            "guard, = (p for p, link in links.items() if link.startswith('/memfd:proc-session-'))\n"
+            "stat = guard.stat()\n"
+            f"env = {{k: os.environ[k] for k in {(BUS, RUNTIME, 'API_TOKEN', 'LAUNCHER_TOKEN')!r}"
+            " if k in os.environ}\n"
+            "stdin = [os.readlink('/proc/self/fd/0'), os.read(0, 1).hex()]\n"
+            "sid = os.getsid(0)\n"
+            "leader, fields = Path(f'/proc/{sid}/stat').read_text().rsplit(')', 1)\n"
+            "wrapper = [leader, int(fields.split()[19])]\n"
+            "Path(sys.argv[1]).write_text(json.dumps([sid, wrapper, stdin, env, "
+            "[int(guard.name), stat.st_dev, stat.st_ino], links[guard], list(links.values())]))\n"
+            f"sys.exit({exit_code})"
+        )
+        env = [f"{key}={value}" for key, value in context.items()]
+        os.environ[registry.ENV_OWNER_SESSION] = f"submitter-{name}"
+        assert (
+            start(
+                name,
+                sys.executable,
+                "-I",
+                "-c",
+                payload,
+                str(out),
+                at=iso(T0),
+                env=[*env, "API_TOKEN=fixture-private-value"],
+            )
+            == 0
+        )
+        assert registry.schedenv_path(name).stat().st_mode & 0o777 == 0o600
+
+    os.environ.update(
+        {
+            "INVOCATION_ID": "synthetic-invocation",
+            BUS: "unix:path=/synthetic-launcher/bus",
+            RUNTIME: "/synthetic-launcher",
+            "LAUNCHER_TOKEN": "launcher-only-value",
+            registry.ENV_OWNER_SESSION: "launcher",
+        }
+    )
+    assert start("immediate", "true") == 0
+    assert wait_terminal("immediate")["exit_code"] == 0
+    assert not calls.exists()
+    assert launch_pass() == 0
+
+    launcher_links = {
+        str(fd.readlink()) for fd in Path("/proc/self/fd").iterdir() if fd.is_symlink()
+    }
+    completed = {name: wait_terminal(name) for name in cases}
+    probe, *launches = map(json.loads, calls.read_text().splitlines())
+    assert probe[0]
+    assert len(launches) == len(cases)
+    for name, context in cases.items():
+        done = completed[name]
+        assert done["exit_code"] == (23 if name == "explicit" else 0)
+        assert done["owner"] == {"session": f"submitter-{name}"}
+        assert done["env"]["API_TOKEN"] == "***"
+        assert done["cost"]["rchar"] > 0
+        sid, wrapper, stdin, seen, guard, guard_link, command_links = json.loads(
+            (tmp_path / name).read_text()
+        )
+        assert sid == done["pid"] == done["pgid"]
+        assert wrapper == [f"{done['pid']} (bash", done["pid_starttime"]]
+        assert stdin == ["/dev/null", ""]
+        assert seen == context | {"API_TOKEN": "fixture-private-value"}
+        assert guard == done["launch_guard"]
+        assert guard_link == f"/memfd:{procfs.launch_guard_name(done['launch_id'])} (deleted)"
+        assert guard_link not in launcher_links
+        assert not registry.schedenv_path(name).exists()
+        assert "fixture-private-value" not in registry.log_path(name).read_text()
+        assert "fixture-private-value" not in registry.meta_path(name).read_text()
+
+        is_probe, pid, starttime, argv, payload_link = next(
+            call
+            for call in launches
+            if any(arg.startswith(f"--unit=proc-job-{name}-") for arg in call[3])
+        )
+        assert not is_probe
+        assert pid == done["pid"]
+        assert starttime == done["pid_starttime"]
+        assert payload_link != "/dev/null"
+        assert payload_link not in command_links
+        assert payload_link not in launcher_links
+        assert "$" not in " ".join(argv)
+    assert "fixture-private-value" not in calls.read_text()
+
+
+def test_scope_spawn_error_closes_both_descriptors(scope_transport, monkeypatch, tmp_path):
+    monkeypatch.setenv("INVOCATION_ID", "synthetic-invocation")
+    monkeypatch.setattr(core, "SCOPE_OK", True)
+    descriptors = []
+
+    def fail(_argv, *, stdin, pass_fds, **_kwargs):
+        (guard,) = pass_fds
+        assert stdin != guard
+        descriptors.extend((stdin, guard))
+        for fd in descriptors:
+            os.fstat(fd)
+        raise OSError("synthetic spawn error")
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    with pytest.raises(spawn.LaunchError, match="synthetic spawn error"):
+        spawn.spawn_job("failed-scope", ["true"], str(tmp_path), None, False, {}, {}, scope=True)
+    assert len(descriptors) == 2
+    for fd in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_scope_failure_does_not_retry_or_claim_success(clock, scope_transport, tmp_path, available):
+    calls, fail = scope_transport
+    marker = tmp_path / "ran"
+    assert start("due", "touch", str(marker), at=iso(T0)) == 0
+    os.environ.update({"INVOCATION_ID": "synthetic-invocation", RUNTIME: "/synthetic-launcher"})
+    if available:
+        os.environ[BUS] = "unix:path=/synthetic-launcher/bus"
+    fail.touch()
+
+    assert launch_pass() == 0
+    assert wait_terminal("due")["status"] == registry.EXITED
+    assert commands.cmd_wait(ns(name="due", timeout=5)) == (
+        registry.EXIT_JOB_FAILED if available else 0
+    )
+    assert launch_pass() == 0
+    assert marker.exists() is not available
+    assert not registry.schedenv_path("due").exists()
+    assert registry.load_record("due")["exit_code"] == (None if available else 0)
+    assert len(calls.read_text().splitlines()) == (2 if available else 1)
+    if available:
+        assert "scope start rejected" in registry.log_path("due").read_text()
 
 
 def test_failed_scheduled_launch_is_recorded_not_retried(clock):

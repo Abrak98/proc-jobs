@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from proc_lib.corelink import core
+
 __all__ = [
     "HeavyJobBusy",
     "LockHolder",
@@ -59,8 +61,6 @@ class HeavyJobBusy(RuntimeError):  # noqa: N818
 
 
 def _lock_dir() -> Path:
-    from proc_lib import core
-
     return Path(core.BASE) / "heavy_job"
 
 

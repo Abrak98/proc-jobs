@@ -3,16 +3,58 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import time
 
 import pytest
 
-from proc_lib import core, registry
+from proc_lib import commands, core, procfs, registry, spawn
+
+from .conftest import ns
 
 
 def write_record(name: str, **fields) -> dict:
     record = {"name": name, **fields}
     (core.BASE / f"{name}.json").write_text(json.dumps(record))
     return record
+
+
+def assert_durable_write(monkeypatch, write, target) -> None:
+    """Drive `write` and prove it fsyncs the temp file before the replace and the folder after it.
+
+    A valid live index is written first, so `save_record`'s `index_set` does not replace a file
+    inside the measured window; only the record's own replace and directory fsync remain.
+    """
+    registry.write_index({})
+    real_fsync = os.fsync
+    real_replace = os.replace
+    events: list[tuple[str, str]] = []
+
+    def is_record_temp(source: str) -> bool:
+        return os.path.dirname(source) == str(target.parent) and os.path.basename(
+            source
+        ).startswith(f"{target.name}.")
+
+    def fsync(fd):
+        events.append(("fsync", os.readlink(f"/proc/self/fd/{fd}")))
+        return real_fsync(fd)
+
+    def replace(src, dst, *args, **kwargs):
+        source = os.fspath(src)
+        events.append(("replace", source))
+        if is_record_temp(source):
+            assert ("fsync", source) in events, f"{source} was replaced before it was fsynced"
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    write()
+    replaces = [
+        i for i, (kind, source) in enumerate(events) if kind == "replace" and is_record_temp(source)
+    ]
+    assert len(replaces) == 1, events
+    assert ("fsync", str(target.parent)) in events[replaces[0] + 1 :], events
 
 
 def test_exit_codes_statuses_and_limits_are_the_documented_values():
@@ -101,10 +143,23 @@ def test_live_entry_keeps_the_few_fields_a_listing_needs():
         "start": 3.0,
         "nxt": True,
         "owner": {"session": "s"},
+        "record_digest": registry.record_digest(running),
     }
+    assert registry.record_digest(running) != registry.record_digest({**running, "log_path": "new"})
     scheduled = {"status": registry.SCHEDULED, "scheduled_ts": 9.0}
     assert registry.live_entry(scheduled) == {"status": "scheduled", "scheduled_ts": 9.0}
     assert registry.live_entry({"status": registry.EXITED}) is None
+
+
+def test_settle_record_does_not_count_a_replacement_as_a_transition():
+    observed = {"name": "job", "status": registry.RUNNING, "pid": 401}
+    current = {"name": "job", "status": registry.SCHEDULED, "scheduled_ts": 200}
+    registry.save_record(current)
+    assert registry.with_lock(lambda: registry.settle_record("job", observed, False)) == (
+        current,
+        False,
+    )
+    assert registry.live_index()["job"] == registry.live_entry(current)
 
 
 def test_the_index_is_rebuilt_from_the_records_and_read_back():
@@ -135,7 +190,15 @@ def test_session_add_appends_and_the_list_has_each_name_once():
 
 def test_current_record_finalises_a_running_job_whose_process_is_gone():
     assert registry.current_record("ghost") is None
-    write_record("gone", status=registry.RUNNING, pid=2_000_000_000, pid_starttime=1, start_ts=1.0)
+    write_record(
+        "gone",
+        status=registry.RUNNING,
+        pid=2_000_000_000,
+        pid_starttime=1,
+        start_ts=1.0,
+        pid_ns=procfs.pid_namespace(),
+        boot_id=procfs.boot_id(),
+    )
     assert registry.current_record("gone")["status"] == registry.EXITED
     assert registry.load_record("gone")["status"] == registry.EXITED
 
@@ -144,3 +207,77 @@ def test_current_record_finalises_a_running_job_whose_process_is_gone():
 def test_current_record_leaves_a_finished_record_as_it_is(status):
     write_record("done", status=status)
     assert registry.current_record("done")["status"] == status
+
+
+def test_save_record_fsyncs_the_temp_file_before_replace_and_the_directory_after(monkeypatch):
+    meta = {"name": "saved", "status": registry.EXITED, "end_ts": time.time()}
+    assert_durable_write(
+        monkeypatch, lambda: registry.save_record(meta), registry.meta_path("saved")
+    )
+
+
+def test_archive_record_fsyncs_the_temp_file_before_replace_and_the_directory_after(monkeypatch):
+    now = time.time()
+    meta = {"name": "archived", "status": registry.EXITED, "end_ts": now}
+    target = registry.history_root() / registry.utc_day(now) / "archived.json"
+    assert_durable_write(monkeypatch, lambda: registry.archive_record(meta, now), target)
+
+
+def test_write_schedenv_fsyncs_the_temp_file_before_replace_and_the_directory_after(monkeypatch):
+    assert_durable_write(
+        monkeypatch,
+        lambda: spawn.write_schedenv("sched", {"A": "1"}),
+        registry.schedenv_path("sched"),
+    )
+
+
+def test_the_three_writers_leave_a_record_that_reads_back_whole():
+    now = time.time()
+    saved = {"name": "saved", "status": registry.EXITED, "end_ts": now}
+    registry.save_record(saved)
+    assert registry.load_record("saved") == saved
+    archived = {"name": "archived", "status": registry.EXITED, "end_ts": now}
+    registry.archive_record(archived, now)
+    assert (registry.history_root() / registry.utc_day(now) / "archived.json").is_file()
+    assert registry.load_record("archived") == archived
+    env = {"A": "1", "B": "two"}
+    spawn.write_schedenv("sched", env)
+    assert spawn.read_schedenv("sched") == env
+    assert stat.S_IMODE(registry.schedenv_path("sched").stat().st_mode) == 0o600
+    direct = core.BASE / "direct.json"
+    registry.write_durably(direct, json.dumps({"name": "direct"}))
+    assert registry.read_record(direct) == {"name": "direct"}
+    assert list(core.BASE.rglob("*.tmp")) == []
+
+
+def _unreadable_lines(err: str, path) -> list[str]:
+    return [ln for ln in err.splitlines() if str(path) in ln and "unreadable" in ln]
+
+
+def test_a_zero_byte_record_is_reported_once_with_its_path_by_status(capsys):
+    broken = core.BASE / "x.json"
+    broken.write_bytes(b"")
+    args = ns(name="x")
+    assert commands.cmd_status(args) == registry.EXIT_NOTFOUND
+    first = capsys.readouterr().err
+    assert len(_unreadable_lines(first, broken)) == 1
+    assert commands.cmd_status(args) == registry.EXIT_NOTFOUND
+    second = capsys.readouterr().err
+    assert _unreadable_lines(second, broken) == []
+
+
+def test_a_zero_byte_record_is_reported_by_list_and_list_all(capsys):
+    healthy = {"name": "healthy", "status": registry.SCHEDULED, "scheduled_ts": time.time() + 3600}
+    (core.BASE / "healthy.json").write_text(json.dumps(healthy))
+    table_broken = core.BASE / "table-broken.json"
+    table_broken.write_bytes(b"")
+    assert commands.cmd_list(ns()) == 0
+    table = capsys.readouterr()
+    assert "healthy" in table.out
+    assert len(_unreadable_lines(table.err, table_broken)) == 1
+    all_broken = core.BASE / "all-broken.json"
+    all_broken.write_bytes(b"")
+    assert commands.cmd_list(ns(all=True)) == 0
+    every = capsys.readouterr()
+    assert "healthy" in every.out
+    assert len(_unreadable_lines(every.err, all_broken)) == 1

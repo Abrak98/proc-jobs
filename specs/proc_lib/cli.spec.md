@@ -37,6 +37,8 @@ so the engine's functions stay callable in-process without dragging argparse alo
   make it not-generic.
 
 ## Acceptance criteria
+- GIVEN `status NAME --confirm-legacy-end` WHEN parsed THEN the explicit migration
+  flag reaches the command; by default it is false (`test_safety.py`).
 - GIVEN any subcommand WHEN invoked with `--help` THEN argparse prints that subcommand's own
   help text (not the top-level one).
 - GIVEN `proc start --name x -- some-cmd --flag value` WHEN parsed THEN `cmd == ["some-cmd",
@@ -51,13 +53,21 @@ so the engine's functions stay callable in-process without dragging argparse alo
   the engine switches to its machine view; without the flag the human view is the default.
 - GIVEN `proc list --running --scheduled --session ID --all` WHEN parsed THEN `running`,
   `scheduled`, `session` and `all` hold the flags; `json` honours the same filters.
+- GIVEN `proc start --need-mb 512 --start-anyway --name x -- cmd` WHEN parsed THEN `need_mb == 512` and `start_anyway` is `True`; both default to `None` / `False`.
+- GIVEN `proc start --worker codex --model gpt --effort high --name x -- cmd` WHEN parsed THEN
+  `worker`, `model` and `effort` hold those values; each defaults to `None`, and the
+  `--worker` choices are `claude` and `codex` (validation of the worktree, the stream flags and
+  secrets is in `commands.cmd_start` / `proc_lib.worker`).
 - GIVEN `proc launch-due` WHEN `main` runs THEN the parser is not built (`test_live_index.py`).
 - GIVEN `proc list` / `ls` with only `--running`, `--scheduled`, `--all`, `--json`, `--full`,
   `--session ID` or `--session=ID` WHEN `main` runs THEN the parser is not built (argparse is
   about 0.3 MB of bytecode read); anything else (`--help`, an abbreviation, a missing value)
   goes to the full parser (`test_live_index.py`).
+- GIVEN a `--worker` job WHEN `proc list --json` runs THEN its row carries a `worker` object and
+  a plain job's row does not; the text table has a `WORKER` column (`test_worker.py`).
+
 - GIVEN `proc list --json` WHEN run THEN the objects carry name, status, alive, exit_code, pid,
-  pid_starttime, owner, start_ts, elapsed_s; `--full` adds the whole record. Measured on the
+  pid_starttime, owner, start_ts, elapsed_s, and `peak_rss_kb` when known; `--full` adds the whole record. Measured on the
   live registry (27,636 records): `list --running [--session ID] --json` reads 0.79 MB
   and 0.05 CPU s at 12 MB peak RSS, inside the 1 MB bound of `cost.spec.md`.
 

@@ -65,7 +65,7 @@ check/claim pair `proc start --heavy` uses around a detached `Popen`.
 
 ## State
 Lockfiles under `<PROC_HOME>/heavy_job/<job_name>.lock` (directory resolved from
-`proc_lib.core.BASE` at call time, via a late import that avoids a circular dependency and
+`proc_lib.core.BASE` at call time through the `proc_lib.corelink` proxy, which avoids a circular dependency and
 picks up test monkeypatches on `core.BASE` automatically). Each lockfile's content:
 ```
 <pid>
@@ -113,8 +113,8 @@ n/a
 | acquire | function | |
 
 ## Dependencies
-None within `proc_lib` other than the late-bound read of `proc_lib.core.BASE` (see State) —
-deliberately not a module-level import: `proc_lib.core` imports the modules that use this one,
+The `proc_lib.corelink` proxy supplies the late-bound read of `proc_lib.core.BASE` (see State) —
+not a dependency on `proc_lib.core`, which imports the modules that use this one,
 so a load-time import here would be circular.
 
 ## Test cases

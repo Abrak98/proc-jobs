@@ -185,33 +185,35 @@ def _make_legacy(name: str) -> None:
     installed version wrote, byte-for-byte in key set."""
     path = core.BASE / f"{name}.json"
     meta = json.loads(path.read_text())
-    del meta["env"]
-    assert set(meta) == LEGACY_KEYS
-    path.write_text(json.dumps(meta, indent=2))
+    registry.save_record({field: meta[field] for field in LEGACY_KEYS})
 
 
-def test_legacy_running_entry_is_listed_waited_and_killed(capsys):
+def test_legacy_running_entry_is_listed_but_cannot_be_killed(capsys):
     start("old", "bash", "-c", "sleep 5")
-    _make_legacy("old")
+    original = _record("old")
+    try:
+        _make_legacy("old")
+        before = _record("old")
+        capsys.readouterr()
+        assert commands.cmd_list(ns()) == 0
+        assert "old" in capsys.readouterr().out
+        assert commands.cmd_list(ns(json=True)) == 0
+        assert json.loads(capsys.readouterr().out)[0]["alive"] is None
 
-    capsys.readouterr()
-    assert commands.cmd_list(ns()) == 0
-    assert "old" in capsys.readouterr().out
-    assert commands.cmd_list(ns(json=True)) == 0
-    assert json.loads(capsys.readouterr().out)[0]["alive"] is True
+        lines = _status_out(capsys, "old").splitlines()
+        assert lines[0].startswith("old: running pid=")
+        assert not any(line.startswith("  env:") for line in lines)
 
-    lines = _status_out(capsys, "old").splitlines()
-    assert lines[0].startswith("old: running pid=")
-    assert not any(line.startswith("  env:") for line in lines)
-
-    assert commands.cmd_wait(ns(name="old", timeout=0)) == registry.EXIT_WAIT_TIMEOUT
-    assert commands.cmd_kill(ns(name="old", force=True)) == 0
-    assert _record("old")["status"] == registry.KILLED
-    assert commands.cmd_wait(ns(name="old", timeout=1)) == registry.EXIT_JOB_FAILED
+        assert commands.cmd_wait(ns(name="old", timeout=0)) == registry.EXIT_WAIT_TIMEOUT
+        assert commands.cmd_kill(ns(name="old", force=True)) == registry.EXIT_KILL_SURVIVORS
+        assert _record("old") == before
+    finally:
+        registry.save_record(original)
+        commands.cmd_kill(ns(name="old", force=True))
 
 
-def test_legacy_exited_entry_waits_clean():
+def test_legacy_exited_entry_does_not_confirm_wait():
     start("oldok", "bash", "-c", "exit 0")
-    _make_legacy("oldok")
     wait_terminal("oldok")
-    assert commands.cmd_wait(ns(name="oldok", timeout=10)) == 0
+    _make_legacy("oldok")
+    assert commands.cmd_wait(ns(name="oldok", timeout=0)) == registry.EXIT_WAIT_TIMEOUT

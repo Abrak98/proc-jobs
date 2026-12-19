@@ -36,8 +36,20 @@ __all__ = [
     "unwrap_command",
 ]
 
-START_VALUE_OPTIONS = frozenset({"--name", "--timeout", "--cwd", "--env", "--at"})
-START_FLAG_OPTIONS = frozenset({"--heavy", "--force-concurrent", "-h", "--help"})
+START_VALUE_OPTIONS = frozenset(
+    {
+        "--name",
+        "--timeout",
+        "--cwd",
+        "--env",
+        "--at",
+        "--need-mb",
+        "--worker",
+        "--model",
+        "--effort",
+    }
+)
+START_FLAG_OPTIONS = frozenset({"--heavy", "--force-concurrent", "--start-anyway", "-h", "--help"})
 
 
 _TRANSPARENT = frozenset(

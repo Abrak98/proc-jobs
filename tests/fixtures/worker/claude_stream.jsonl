@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","session_id":"sess-abc","model":"opus"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la"}}],"usage":{"input_tokens":100,"cache_creation_input_tokens":10,"cache_read_input_tokens":1000,"output_tokens":50}}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"total 0"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/tmp/work/src/app.py","old_string":"a","new_string":"b"}}],"usage":{"input_tokens":200,"cache_creation_input_tokens":20,"cache_read_input_tokens":2000,"output_tokens":60}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Read","input":{"file_path":"/tmp/work/README.md"}}],"usage":{"input_tokens":300,"cache_creation_input_tokens":30,"cache_read_input_tokens":3000,"output_tokens":70}}}
+REPL mode requested but not available
+{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.42,"usage":{"input_tokens":600,"cache_creation_input_tokens":60,"cache_read_input_tokens":6000,"output_tokens":180}}
