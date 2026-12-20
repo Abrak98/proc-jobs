@@ -11,13 +11,17 @@ ticket links and may have left remarks there.
 1. `scripts/public_transfer.py merge <tree hash>` checks that the candidate is one the weekly run
    audited, that the private branch `transfer-<tree>` still holds the audited commit with that
    tree, that the branch `public-mirror` and the public main branch both still hold the tip the
-   candidate was built on, and that the private pull request carries no remark (a remark is a
-   "no": see below). Any failed check refuses the merge and touches nothing.
+   candidate was built on, that the audit receipt of the candidate shows all three checks clean
+   for exactly that tree, commit and parent, that the private pull request is still open, a
+   draft, against `public-mirror` and at the audited commit, and that it carries no remark (a
+   remark is a "no": see below). It then runs `gitleaks` and the deny-list scan again on the
+   fetched commit. Any failed check or finding refuses the merge and touches nothing.
 2. It pushes the same commit to the public repository as a branch and opens the pull request
    there: the public main ruleset takes changes only through a pull request, so a direct push to
    `main` is not possible. The public pull request exists only for as long as the required checks
    take, and the public repository has received nothing before this step.
-3. It waits for the required checks, squash-merges the pull request, checks that the public main
+3. It waits for the required checks, checks the private pull request and `public-mirror` once more
+   (a pull request marked ready meanwhile stops the merge), squash-merges the pull request, checks that the public main
    tree is the audited tree and deletes the public branch. A failed check or a mismatch refuses
    the merge and leaves that pull request open.
 4. It closes the private pull request with a comment naming the public commit, moves

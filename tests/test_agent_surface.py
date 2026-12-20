@@ -212,8 +212,8 @@ def test_legacy_running_entry_is_listed_but_cannot_be_killed(capsys):
         commands.cmd_kill(ns(name="old", force=True))
 
 
-def test_legacy_exited_entry_does_not_confirm_wait():
+def test_legacy_exited_entry_with_gone_leader_is_settled_for_wait():
     start("oldok", "bash", "-c", "exit 0")
     wait_terminal("oldok")
     _make_legacy("oldok")
-    assert commands.cmd_wait(ns(name="oldok", timeout=0)) == registry.EXIT_WAIT_TIMEOUT
+    assert commands.cmd_wait(ns(name="oldok", timeout=0)) == 0

@@ -40,6 +40,8 @@ Read `/proc` and signal processes safely: the PID-reuse guard (`is_alive`), the 
 - GIVEN a process with a non-UTF-8 name WHEN scanning its session THEN the name
   cannot conceal a live member and malformed stat evidence aborts the scan
   (`test_safety.py`).
+- GIVEN another boot's record WHEN the journal does not prove its end THEN `job_alive` is `None`
+  and no signal is sent (`test_earlier_boot.py`, `test_safety.py`).
 - GIVEN a pre-guard local session WHEN its PID is present, a member survives or the
   namespace differs THEN explicit end confirmation fails without signaling (`test_safety.py`).
 - GIVEN a replacement session or a foreign namespace with matching PIDs WHEN a job is
@@ -63,6 +65,8 @@ No registry writes.
 - `legacy_session_empty(meta)` — for explicit migration on the original host only.
   Require a matching PID namespace, an unrestricted local procfs view, an absent
   leader PID and a stable empty session scan. Never verify a live member this way.
+- `leader_visible(meta)` — whether the recorded leader PID is a live, non-zombie process whose
+  starttime matches the record (any live process when no starttime was recorded). No ownership.
 - `read_member(pid)`, `read_starttime(pid)`, `capture_starttime(pid)`, `is_alive(pid, starttime)`
   — process observations, not authority to signal a job.
 - `pid_namespace()`, `boot_id()`, `launch_guard_name(launch_id)` — launch identity inputs.
@@ -72,7 +76,14 @@ No registry writes.
   result also requires that the leader PID is absent or still has the recorded
   starttime and SID, is dead and has no other threads. The leader and thread
   checks occur after enumeration and before the closing fork-counter read.
-- `job_alive(meta)` — `True` for verified liveness, `False` for ended, `None` for unknown.
+- `ended_in_earlier_boot(meta, probe=True)` — whether a complete modern launch (PID, starttime,
+  start time, boot ID, namespace, launch ID, guard) of another boot is proven ended: the
+  journal evidence (`core.earlier_boot_last_entry`) puts the recorded boot's end between the
+  launch and now, this boot's procfs is unrestricted with a single-level PID view, and the
+  session scan is verified empty. A live session leader with another starttime, or any member,
+  is not an empty session. Confers no ownership; with `probe=False` it starts no program.
+- `job_alive(meta, probe=True)` — `True` for verified liveness, `False` for ended (a verified
+  empty session in the recorded view, or `ended_in_earlier_boot`), `None` for unknown.
 - `session_peak_kb(meta)`, `session_cpu_ticks(meta)` — live RSS and CPU counters from
   verified members; `None` when no confirmed sample exists.
   CPU is a total over the verified scan, not a sum of the readable subset. Each stat
@@ -98,6 +109,7 @@ Those of `specs/proc_lib/core.spec.md`; nothing is added or changed by the split
 | launch_id | field | |
 | launch_guard | field | |
 | job_members | function | |
+| ended_in_earlier_boot | function | |
 | signal_session | function | |
 
 ## Dependencies

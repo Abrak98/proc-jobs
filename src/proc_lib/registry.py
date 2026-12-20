@@ -34,7 +34,12 @@ from pathlib import Path
 
 from proc_lib import cost
 from proc_lib.corelink import core
-from proc_lib.procfs import job_alive, legacy_session_empty
+from proc_lib.procfs import (
+    boot_id,
+    job_alive,
+    leader_visible,
+    legacy_session_empty,
+)
 
 __all__ = [
     "ENV_JOB_NAME",
@@ -95,6 +100,7 @@ __all__ = [
     "record_digest",
     "session_unsettled",
     "reconcile",
+    "warm_boot_evidence",
     "reconcile_and_save",
     "record_peak_kb",
     "rss_path",
@@ -688,14 +694,32 @@ def _report_unverified(meta: dict) -> None:
 def session_unsettled(meta: dict) -> bool:
     """Return whether the registry still needs process evidence before treating a run as ended."""
     status = meta.get("status")
-    return status == RUNNING or (
-        status in TERMINAL and meta.get("pid") is not None and meta.get("session_ended") is not True
+    if status == RUNNING:
+        return True
+    if status not in TERMINAL or meta.get("pid") is None or meta.get("session_ended") is True:
+        return False
+    return not _identityless_and_gone(meta)
+
+
+def _identityless_and_gone(meta: dict) -> bool:
+    return (
+        meta.get("boot_id") is None
+        and meta.get("launch_id") is None
+        and not meta.get("next_run")
+        and not leader_visible(meta)
     )
+
+
+def warm_boot_evidence(name: str) -> None:
+    """Gather the journal proof for a running record before the caller takes the registry lock."""
+    meta = load_record(name)
+    if meta is not None and meta.get("status") == RUNNING and meta.get("boot_id") != boot_id():
+        job_alive(meta)
 
 
 def reconcile(meta: dict) -> dict:
     if session_unsettled(meta):
-        _apply_observation(meta, job_alive(meta))
+        _apply_observation(meta, job_alive(meta, probe=False))
     return meta
 
 
@@ -707,7 +731,21 @@ def _apply_observation(meta: dict, alive: bool | None) -> None:
         if meta.get("status") in TERMINAL:
             meta.update(status=RUNNING, end_ts=None, exit_code=None)
         return
+    reason = _earlier_boot_reason(meta) if meta.get("status") == RUNNING else None
+    had_end = meta.get("end_ts") is not None
     _finish_record(meta, *read_rc_file(meta))
+    if reason is not None and meta.get("status") != SCHEDULED:
+        meta["end_reason"] = reason
+        if not had_end:
+            meta["end_ts"] = None
+        if meta.get("status") == EXITED and meta.get("exit_code") is None:
+            meta["status"] = LOST
+
+
+def _earlier_boot_reason(meta: dict) -> str | None:
+    if meta.get("boot_id") in (None, boot_id()):
+        return None
+    return f"launched in earlier boot {meta['boot_id']}, which the local journal shows ended"
 
 
 def _finish_record(meta: dict, rc: int | None, job_cost: dict | None) -> None:

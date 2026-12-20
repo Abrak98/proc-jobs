@@ -55,8 +55,10 @@ def _elapsed_seconds(meta: dict) -> int | None:
     start = meta.get("start_ts")
     if start is None:
         return None
-    end = meta.get("end_ts") if meta.get("status") in TERMINAL else None
-    return max(0, int((end if end else core.now()) - start))
+    if meta.get("status") not in TERMINAL:
+        return max(0, int(core.now() - start))
+    end = meta.get("end_ts")
+    return None if end is None else max(0, int(end - start))
 
 
 def _human_duration(secs: int) -> str:
@@ -231,6 +233,8 @@ def status_lines(meta: dict, worker_view: dict | None = None) -> list[str]:
         lines.append(f"  next run: {iso_short(meta['next_run']['at_ts'])}")
     if meta.get("end_ts") is not None:
         lines.append(f"  ended: {iso_utc(meta['end_ts'])}")
+    if meta.get("end_reason"):
+        lines.append(f"  end reason: {meta['end_reason']}")
     to = meta.get("timeout")
     lines.append(f"  timeout: {'none' if to is None else f'{to}s'}")
     job_env = meta.get("env") or {}

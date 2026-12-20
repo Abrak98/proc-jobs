@@ -82,7 +82,13 @@ is a snapshot of the checkout, so pick up a later change with
 `uv tool install --reinstall .` from the clone (pipx: `pipx install --force [--python ...] .`).
 Jobs already running keep running across the reinstall, and the registry format is kept
 readable, but a legacy running job without launch identity cannot be verified or stopped.
-On the original host, use `proc status NAME --confirm-legacy-end` to settle a
+After a host reboot a guarded job of the earlier boot is settled by `proc status`, `wait`,
+`list` or the minute pass as `lost` (`exited` with its code when a valid `.rc` survived) with an
+`end reason:`, and `proc rm` removes it, only when the local system journal shows that boot
+ending after the launch and its session is verified empty. A differing boot ID alone, a missing
+PID or a sidecar is not proof: the record stays running and unverified. Nothing is signaled
+and no end time or cost is invented.
+On the original host, use `proc status NAME --confirm-legacy-end` to settle another
 pre-guard record only after the wrapper and every session member have gone.
 This requires a matching PID namespace and wrapper sidecar, never signals a
 process, and refuses pending schedules. It keeps the log and record.

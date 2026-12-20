@@ -102,3 +102,82 @@ def test_closed_record_needs_observation_until_exit_is_confirmed():
         assert not registry.session_unsettled({**closed, "session_ended": True})
     finally:
         terminate_job_tree("cwa")
+
+
+def _legacy_terminal_record(name: str, pid: int, starttime: int | None) -> dict:
+    return {
+        "name": name,
+        "cmd": ["true"],
+        "cwd": "/tmp",
+        "pid": pid,
+        "pgid": pid,
+        "start_ts": core.now() - 100,
+        "pid_starttime": starttime,
+        "pid_ns": "pid:[4026532221]",
+        "status": "exited",
+        "exit_code": 0,
+        "end_ts": core.now() - 50,
+    }
+
+
+def _dead_pid() -> int:
+    child = subprocess.Popen(["true"])
+    child.wait()
+    return child.pid
+
+
+def test_legacy_terminal_record_without_identity_is_settled_and_does_not_block_its_name():
+    record = _legacy_terminal_record("legacy", _dead_pid(), 1)
+    registry.save_record(record)
+    assert not registry.session_unsettled(record)
+    assert commands.cmd_rm(ns(name=["legacy"], force=False)) == 0
+    assert start("legacy", "bash", "-c", "exit 0") == 0
+    assert registry.load_record("legacy")["launch_id"]
+    wait_terminal("legacy")
+    registry.save_record(_legacy_terminal_record("legacy2", _dead_pid(), 1))
+    assert commands.cmd_rm(ns(name=["legacy2"], force=False)) == 0
+    assert registry.load_record("legacy2") is None
+
+
+def test_legacy_terminal_record_without_recorded_starttime_and_dead_pid_is_settled():
+    assert not registry.session_unsettled(_legacy_terminal_record("nost", _dead_pid(), None))
+
+
+def test_legacy_terminal_record_whose_leader_is_visible_stays_unsettled():
+    start("seen", "sleep", "30")
+    try:
+        live = registry.load_record("seen")
+        record = _legacy_terminal_record("seen", live["pid"], live["pid_starttime"])
+        assert registry.session_unsettled(record)
+    finally:
+        terminate_job_tree("seen")
+
+
+def test_legacy_terminal_record_whose_pid_was_reused_is_settled():
+    start("reused", "sleep", "30")
+    try:
+        live = registry.load_record("reused")
+        record = _legacy_terminal_record("reused", live["pid"], live["pid_starttime"] - 1)
+        assert not registry.session_unsettled(record)
+    finally:
+        terminate_job_tree("reused")
+
+
+def test_terminal_record_with_identity_or_pending_run_stays_unsettled_when_unverified():
+    base = _legacy_terminal_record("ident", _dead_pid(), 1)
+    assert registry.session_unsettled({**base, "boot_id": "b"})
+    assert registry.session_unsettled({**base, "launch_id": "l"})
+    assert registry.session_unsettled({**base, "next_run": {"spec": {}}})
+
+
+def test_leader_visible_reports_live_matching_leader_only():
+    start("vis", "sleep", "30")
+    try:
+        live = registry.load_record("vis")
+        assert procfs.leader_visible(live)
+        assert procfs.leader_visible({**live, "pid_starttime": None})
+        assert not procfs.leader_visible({**live, "pid_starttime": live["pid_starttime"] - 1})
+    finally:
+        terminate_job_tree("vis")
+    assert not procfs.leader_visible({"pid": _dead_pid(), "pid_starttime": 1})
+    assert not procfs.leader_visible({"pid": None})
