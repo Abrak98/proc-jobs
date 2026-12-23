@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A guarded job whose launch boot the local system journal proves ended before the current boot,
+  with a verified empty session, is settled as `lost` (or `exited` with a valid sidecar code)
+  with an `end_reason`, no end time and no cost, by `status`, `wait`, `list` and the minute
+  pass, so it no longer blocks the next run after a host reboot. A differing boot ID alone, a
+  missing PID or a sidecar still prove nothing and nothing is signaled.
 - Registry and scheduled-environment writes go through `registry.write_durably` (temp file,
   flush, fsync, replace, folder fsync), so an unclean stop (WSL or host power loss) can no
   longer leave a 0-byte `<name>.json` or `<name>.schedenv`. A record already unreadable on disk
@@ -162,9 +167,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `gates` CI job was failing on every push/PR: `pre-commit run --all-files`
-  tried to clone the private `Abrak98/headspec` hook repo, which a fresh GitHub
+  tried to clone a private hook repository, which a fresh GitHub
   Actions runner has no credentials for. CI now runs against a trimmed
-  `.pre-commit-ci.yaml` that omits the headspec repo block until it is published.
+  `.pre-commit-ci.yaml` that omits that repository's block until it is published.
 
 ## [0.1.0] - 2026-05-31
 

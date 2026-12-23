@@ -20,11 +20,13 @@ from proc_lib.corelink import core
 __all__ = [
     "boot_id",
     "capture_starttime",
+    "ended_in_earlier_boot",
     "is_alive",
     "job_alive",
     "job_members",
     "launch_guard_name",
     "legacy_session_empty",
+    "leader_visible",
     "pid_namespace",
     "read_member",
     "read_starttime",
@@ -71,10 +73,7 @@ def _local_view(meta: dict) -> bool:
 
 
 def _local_pid_view(meta: dict) -> bool:
-    if meta.get("pid_ns") != pid_namespace():
-        return False
-    with open("/proc/self/status") as fh:
-        return any(line.split() == ["NSpid:", str(os.getpid())] for line in fh)
+    return meta.get("pid_ns") == pid_namespace() and _single_level_pid_view()
 
 
 def launch_guard_name(launch_id: str) -> str:
@@ -177,20 +176,79 @@ def _job_members(
             return None
 
 
+def _unrestricted_local_procfs() -> bool:
+    with open("/proc/self/mountinfo") as mounts:
+        views = [line for line in mounts if line.split()[4] == "/proc"]
+    return len(views) == 1 and " - proc " in views[0] and "hidepid=" not in views[0]
+
+
+def _single_level_pid_view() -> bool:
+    with open("/proc/self/status") as fh:
+        return any(line.split() == ["NSpid:", str(os.getpid())] for line in fh)
+
+
 def legacy_session_empty(meta: dict) -> bool:
     """Prove absence on the original host without granting ownership of any process."""
     sid = meta.get("pid")
     if type(sid) is not int or sid <= 1 or meta.get("pgid") != sid or not _local_pid_view(meta):
         return False
-    with open("/proc/self/mountinfo") as mounts:
-        views = [line for line in mounts if line.split()[4] == "/proc"]
-    if len(views) != 1 or " - proc " not in views[0] or "hidepid=" in views[0]:
+    if not _unrestricted_local_procfs():
         return False
     try:
         os.stat(f"/proc/{sid}")
     except FileNotFoundError:
         return _job_members(meta) == []
     return False
+
+
+def _complete_modern_identity(meta: dict) -> bool:
+    sid, guard = meta.get("pid"), meta.get("launch_guard")
+    return (
+        type(sid) is int
+        and sid > 1
+        and type(meta.get("pid_starttime")) is int
+        and meta["pid_starttime"] > 0
+        and type(meta.get("start_ts")) in (int, float)
+        and meta["start_ts"] > 0
+        and isinstance(meta.get("boot_id"), str)
+        and isinstance(meta.get("pid_ns"), str)
+        and isinstance(meta.get("launch_id"), str)
+        and bool(meta["launch_id"])
+        and isinstance(guard, list)
+        and len(guard) == 3
+        and all(type(item) is int for item in guard)
+    )
+
+
+def ended_in_earlier_boot(meta: dict, *, probe: bool = True) -> bool:
+    """Prove that a complete modern launch ran in an earlier boot of this host and left no session.
+
+    Requires the local journal to show the recorded boot ending after the launch, an
+    unrestricted single-level procfs view in this boot, and a verified empty session.
+    Confers no ownership of any process and never authorizes a signal.
+    """
+    if not _complete_modern_identity(meta) or meta["boot_id"] == boot_id():
+        return False
+    if not (_single_level_pid_view() and _unrestricted_local_procfs()):
+        return False
+    last_entry = core.earlier_boot_last_entry(meta["boot_id"], probe=probe)
+    if last_entry is None or not meta["start_ts"] <= last_entry <= core.now():
+        return False
+    return _job_members(meta) == []
+
+
+def leader_visible(meta: dict) -> bool:
+    """Return whether the recorded leader PID is a live process that may be the recorded one.
+
+    A different starttime means the PID was reused; a recorded starttime of None cannot
+    rule that out, so any live process at the PID counts as visible. Confers no ownership.
+    """
+    sid = meta.get("pid")
+    member = read_member(sid) if type(sid) is int and sid > 0 else None
+    if member is None or member[2] in _DEAD_STATES:
+        return False
+    recorded = meta.get("pid_starttime")
+    return recorded is None or member[0] == recorded
 
 
 def job_members(
@@ -203,11 +261,18 @@ def job_members(
     return _job_members(meta, require_original_leader=require_original_leader)
 
 
-def job_alive(meta: dict) -> bool | None:
-    """Report live, ended, or unverified without treating an unverified view as an exit."""
+def job_alive(meta: dict, *, probe: bool = True) -> bool | None:
+    """Report live, ended, or unverified without treating an unverified view as an exit.
+
+    A record of another boot is ended only when `ended_in_earlier_boot` proves it. With
+    ``probe=False`` no program is started to gather that proof (for a caller holding the
+    registry lock).
+    """
     sid = meta.get("pid")
-    if type(sid) is not int or sid <= 0 or not _local_view(meta):
+    if type(sid) is not int or sid <= 0:
         return None
+    if not _local_view(meta):
+        return False if ended_in_earlier_boot(meta, probe=probe) else None
     if _owns_leader(meta):
         return True
     members = _job_members(meta)

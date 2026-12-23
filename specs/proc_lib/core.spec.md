@@ -113,6 +113,25 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   an exit. A positively identified session restores a prematurely exited record,
   even when the wrapper previously wrote an exit code. All terminal records with a
   recorded PID require confirmed session end, including legacy records with an exit code.
+  The one exception is a terminal record with neither `boot_id` nor `launch_id` and no
+  pending run, written before session identity existed, whose recorded leader is not a
+  visible live process (absent, dead, or a reused PID with a different starttime): its exit
+  is already recorded and no process can be proved to belong to it, so it is settled and
+  `start` and `rm` under its name proceed. A visible leader keeps it unsettled.
+  A running record of a complete modern launch whose `boot_id` differs from the current boot
+  is ended only when the local system journal positively proves it (`boot_history.spec.md`):
+  the journal of this machine holds entries of the current boot and of the recorded boot, the
+  recorded boot's last entry is not before the launch and not after now, the caller sees an
+  unrestricted single-level procfs, and the recorded session scan is verified empty. Then the
+  record gets status `lost` (`exited` with the sidecar's code when a valid `.rc` exists), an
+  `end_reason`, `session_ended` and no `end_ts`, so no duration or cost is invented; `rm`
+  works on it without `--force` and a caller that checks one record or the live list sees it
+  end. A differing boot ID alone, a missing PID, age, a sidecar or a partial identity prove
+  nothing: the record stays running and unverified. No signal is sent on this evidence.
+  The journal is read outside the registry lock (`warm_boot_evidence` before a locked
+  command; the observation of `status`, `wait`, `list` and `launch-due`); a reconcile that
+  holds the lock only uses evidence already read. Residual limit: a locked command that has
+  no earlier read leaves such a record unchanged until the next unlocked observation.
   An unverified closure cannot authorize removal, history expiry or a terminal wait verdict.
   A confirmed end is remembered in the record. The full protocol is in `procfs.spec.md`.
 - **Explicit upgrade on the original host.** `status NAME --confirm-legacy-end`
@@ -120,7 +139,8 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   it. The registry is single-host: an earlier boot cannot retain live processes.
   Require the recorded namespace, an independently verified empty session and
   matching wrapper evidence. Never accept partial modern identities, signal,
-  remove files or promote a pending run. Ordinary reconciliation remains strict.
+  remove files or promote a pending run. Ordinary reconciliation stays strict except for the
+  records the paragraph above settles as ended without a flag.
 - **Pidfds only.** Revalidate each member's starttime, SID and ownership after opening
   its pidfd and signal through that handle. Refuse when safe delivery is unavailable.
   A descendant that calls `setsid()` leaves the managed session.
@@ -211,6 +231,15 @@ and without ever risking a signal reaching a PID that isn't actually the job it 
   second long-lived process, both of which the supervisor is explicitly meant to avoid needing.
 
 ## Acceptance criteria
+- GIVEN a complete guarded launch of another boot that the local journal shows ended after the
+  launch, with an empty session WHEN `status`, `wait`, `list` or `launch-due` observes it THEN it
+  is settled `lost` (or `exited` with a valid sidecar code) with an `end_reason`, no `end_ts`,
+  and leaves the live index; nothing is signaled and `rm` removes it without `--force`
+  (`test_earlier_boot.py`).
+- GIVEN a record of another boot with no journal proof (random boot ID, unreadable or inconsistent
+  journal, partial identity, a reused PID, a remaining member) WHEN `status` or
+  `status --confirm-legacy-end` runs THEN it stays running and nothing is signaled
+  (`test_earlier_boot.py`).
 - GIVEN a legacy job with matching namespace and wrapper evidence WHEN the owner
   explicitly confirms its end on the original host THEN only a verified empty
   session is settled (`test_safety.py`).
@@ -357,6 +386,7 @@ Job metadata (`<name>.json`), the schema every method reads/writes:
   "pid_starttime": int | null,   # /proc starttime at capture, PID-reuse guard
   "pid_ns": str, "boot_id": str, # process view of the launcher
   "launch_id": str, "launch_guard": [fd, device, inode], # inherited run identity
+  "end_reason": str,           # optional; why an unverifiable record was settled as ended
   "session_ended": true,       # optional; a visible session was confirmed empty
   "timeout": int | null,   # seconds, if --timeout was given
   "env": dict[str, str],   # --env overrides, secret values masked "***"; ABSENT on

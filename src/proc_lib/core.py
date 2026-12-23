@@ -15,6 +15,7 @@ only when it actually starts a job.
 The engine is split by responsibility; each piece owns its names and lists them in its own
 ``__all__``:
 
+  boot_history  proof from the local journal that a boot ended before this one
   procfs     /proc reading, the PID-reuse guard, session scan and signaling
   registry   records, history, live index, registry lock, reconcile
   render     status/list text and JSON, durations, the error line
@@ -24,7 +25,8 @@ The engine is split by responsibility; each piece owns its names and lists them 
 
 This module holds what a caller may replace: ``BASE``, ``now``, ``SCOPE_OK``,
 ``KILL_GRACE_SECONDS``, ``KILL_DRAIN_POLLS``, and the functions ``with_lock``, ``index_set``,
-``signal_session``, ``session_scan`` and ``gnu_time`` (imported from their owners). The
+``signal_session``, ``session_scan``, ``earlier_boot_last_entry`` and ``gnu_time`` (imported from
+their owners). The
 pieces read them through this module at call time (:mod:`proc_lib.corelink`), so a
 monkeypatch here takes effect in all of them.
 """
@@ -35,6 +37,7 @@ import os
 import time
 from pathlib import Path
 
+from proc_lib.boot_history import earlier_boot_last_entry as earlier_boot_last_entry
 from proc_lib.procfs import session_scan as session_scan
 from proc_lib.procfs import signal_session as signal_session
 from proc_lib.registry import index_set as index_set

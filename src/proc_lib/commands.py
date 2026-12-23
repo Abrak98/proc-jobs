@@ -71,6 +71,7 @@ from proc_lib.registry import (
     session_unsettled,
     settle_record,
     utc_day,
+    warm_boot_evidence,
 )
 from proc_lib.render import (
     cmd_str,
@@ -259,6 +260,8 @@ def cmd_start(args) -> int:
             error_line(str(e))
             return EXIT_USAGE
 
+    warm_boot_evidence(name)
+
     def op():
         existing = load_record(name)
         if existing is not None:
@@ -407,6 +410,7 @@ def cmd_reschedule(args) -> int:
     if not _ensure_launcher():
         return EXIT_LAUNCHER
     name = args.name
+    warm_boot_evidence(name)
 
     def op():
         m = load_record(name)
@@ -969,6 +973,7 @@ def _launch_identity(meta: dict) -> tuple | None:
 
 def cmd_kill(args) -> int:
     sig = signal.SIGKILL if args.force else signal.SIGTERM
+    warm_boot_evidence(args.name)
 
     def op():
         meta = load_record(args.name)
@@ -1125,6 +1130,8 @@ def _job_files(name: str, m: dict | None) -> list[Path]:
 
 
 def _rm_one(name: str, force: bool) -> int:
+    warm_boot_evidence(name)
+
     def remove(meta):
         hlock = core.BASE / "heavy_job" / f"{name}.lock"
         for f in (*_job_files(name, meta), hlock, schedenv_path(name)):

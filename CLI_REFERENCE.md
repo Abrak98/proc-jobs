@@ -195,9 +195,23 @@ followed by indented detail lines — `log:` (always line 2), `cmd:`, `cwd:`,
 wrapper recorded them; "peak RSS not recorded (<why>)" when GNU time was unavailable); `next run:` while a running job has asked to run again, and
 `overdue:` when a scheduled job is more than 3 minutes late (the launcher is not firing).
 
+A running record of a complete guarded launch from an earlier boot is settled when the local
+system journal proves that boot ended after the launch (`boot_history`) and the recorded session
+is verified empty from an unrestricted single-level `/proc`: status becomes `lost` (or `exited`
+when a valid `.rc` sidecar holds an exit code), the record gains `end_reason` (printed as
+`end reason:` and present in `--json`) and `session_ended`, has no `ended:` time or cost (none
+was observed), leaves the live index, and `proc rm` removes it without `--force`. `status`,
+`wait`, `list` and the minute pass settle it; `start`, `reschedule`, `rm` and `kill` observe it
+first. A differing boot ID, a missing PID, the age of the record, a sidecar, a partial identity,
+a journal that is unreadable, from another machine or inconsistent with the launch time, or a
+remaining session member prove nothing: the record is left running and unverified, and
+`--confirm-legacy-end` does not apply to it. No process is ever signaled on this evidence. The
+journal is read once per boot and process, outside the registry lock; a locked command with no
+earlier read leaves the record unchanged until the next unlocked observation.
+
 A running record is left unchanged when the current process view cannot verify the job.
-This includes a different PID namespace or boot, a legacy record without launch
-identity, or a session whose original leader exited and whose members no longer hold
+This includes a different PID namespace, a legacy record without launch
+identity while its leader PID is visible, or a session whose original leader exited and whose members no longer hold
 their inherited launch guard. JSON reports `"alive": null` in that case, without live
 process metrics. A previously closed record is restored only when its original
 session is positively identified, even if its wrapper recorded an exit code. The
@@ -210,7 +224,8 @@ explicit upgrade check requires a pre-guard flat record with the local PID
 namespace, no pending start, a matching wrapper sidecar written since launch,
 an absent leader PID and a stable empty session in a visible process table.
 It settles the record under lock without signaling or deleting anything.
-A failed check exits 2. Ordinary status never performs this migration.
+A failed check exits 2. The check is unchanged; ordinary status separately settles, without signaling anything,
+the stale records described above.
 
 A `--worker` job additionally prints these lines after the job's own details, computed on
 read (proc keeps no daemon) from the harness's JSON stream, the worktree's git diff and the

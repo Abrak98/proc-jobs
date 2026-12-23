@@ -121,3 +121,10 @@ def terminate_job_tree(name, deadline_s=10.0) -> None:
             raise AssertionError(f"{name} still has live processes after {deadline_s}s: {m}")
         procfs.signal_session(m, 15)
         time.sleep(0.02)
+
+
+@pytest.fixture(autouse=True)
+def no_host_journal(monkeypatch):
+    """No test reads the real system journal: a record of another boot is unproven unless a test
+    supplies its own host evidence."""
+    monkeypatch.setattr(core, "earlier_boot_last_entry", lambda boot, probe=True: None)

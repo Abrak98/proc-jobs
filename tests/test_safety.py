@@ -1033,14 +1033,10 @@ def legacy_service():
     return meta
 
 
-@pytest.mark.parametrize("status", ["running", "exited"])
-def test_confirm_legacy_end_releases_service_name(legacy_service, status):
+def test_confirm_legacy_end_releases_service_name(legacy_service):
     from proc_lib import cli
 
     name = legacy_service["name"]
-    if status == "exited":
-        legacy_service.update(status=status, exit_code=0, end_ts=time.time())
-        registry.save_record(legacy_service)
     assert cli.main(["status", name]) == 0
     assert registry.load_record(name) == legacy_service
     assert cli.main(["status", name, "--confirm-legacy-end"]) == 0
@@ -1193,9 +1189,7 @@ def test_legacy_confirmation_uses_one_receipt_and_one_peak(legacy_service, monke
     sidecar = registry.rc_path(name)
     sidecar.write_text("0\nmaxrss_kb 42\n")
     registry.record_peak_kb(name, 42)
-    registry.save_record(
-        {**legacy_service, "status": "exited", "exit_code": 0, "cost": {"maxrss_kb": 42}}
-    )
+    registry.save_record({**legacy_service, "cost": {"maxrss_kb": 42}})
 
     def replace_receipt(sid):
         sidecar.write_text("1\nmaxrss_kb 100\n")

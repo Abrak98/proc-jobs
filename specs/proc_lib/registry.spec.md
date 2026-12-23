@@ -23,6 +23,13 @@ The job registry of the engine (`specs/proc_lib/core.spec.md`): the paths of a j
   `session_ended`. A wrapper exit code cannot confirm a session's end. If verified live,
   the record is restored to running; if verified empty, its end is recorded. Unverified
   closures and their pending schedules are retained, including in expired history folders.
+  A terminal record without `boot_id` and `launch_id` and without a pending run, whose
+  recorded leader is not visibly alive, counts as settled (`session_unsettled` is false).
+  Rationale: such a record can never be verified (it has no boot, launch or guard to match),
+  and a host reboot changes the namespace it names, so requiring the recorded namespace to
+  equal the current one would keep every pre-reboot record blocked forever. The rule
+  therefore checks the leader PID alone and deliberately gives up descendants of a gone
+  leader: legacy records could never be signaled, so nothing that was protected is lost.
   Archive updates the index in the same lock section as the move, and never drops a newly
   recovered live entry.
   An observation made outside the lock is applied only to the matching locked snapshot.
@@ -44,6 +51,10 @@ The job registry of the engine (`specs/proc_lib/core.spec.md`): the paths of a j
   the same open file it parses, applies that receipt once, and never recounts a
   recorded peak. A symlink or stale receipt substituted before open cannot
   authorize settlement (`test_safety.py`).
+- GIVEN a terminal record with no `boot_id` or `launch_id` WHEN its leader is absent or a
+  reused PID THEN `start` and `rm` of its name proceed; WHEN the leader is visibly alive, or the
+  record carries an identity or a pending run, THEN it stays unsettled
+  (`test_reconcile_pid_namespace.py`).
 - GIVEN a retained legacy job with a namespace WHEN explicit confirmation succeeds
   THEN the settled record leaves the index and ordinary removal and reuse work.
   Missing or stale sidecars, inconsistent identity or pending starts prevent migration
@@ -71,6 +82,7 @@ The job registry of the engine (`specs/proc_lib/core.spec.md`): the paths of a j
 - `_read_index`, `write_index`, `rebuild_index`, `index_locked`, `index_set`, `live_index`, `session_add`, `session_names` — the live index and session lists.
 - `peaks_path`, `recent_peaks_kb(name)`, `record_peak_kb(name, kb)` — the last `PEAKS_KEPT` (5) peak RSS figures of a job name, one JSON list in `peaks/<name>.json`, appended by `reconcile` when it folds a finished job's `.rc` that carries `maxrss_kb`; they outlive `rm`, which is what lets `memory_check` know a name's past runs.
 - `with_lock(fn)` — the registry flock.
+- `warm_boot_evidence(name)` — before a locked command, observe a running record once outside the lock so the journal proof of an earlier boot is read there (`procfs.job_alive`); `reconcile` under the lock uses only evidence already read (`probe=False`). A record settled on that proof gets an `end_reason` and no `end_ts`.
 - `session_unsettled(meta)` — whether a stored run needs process evidence before it can be treated as finished.
 - `parse_rc`, `read_rc_file`, `read_rc`, `reconcile`, `reconcile_and_save`, `current_record`, `_apply_next_run` — finishing a job from its `.rc`.
 - `record_digest(meta)` — SHA-256 of the full JSON record serialized with sorted keys.
@@ -98,7 +110,9 @@ Those of `specs/proc_lib/core.spec.md`; nothing is added or changed by the split
 | INDEX_VERSION | const | |
 | record_digest | function | |
 | session_ended | field | |
+| end_reason | field | |
 | session_unsettled | function | |
+| warm_boot_evidence | function | |
 | settle_record | function | |
 
 ## Dependencies
