@@ -4,6 +4,8 @@ dir so no real ~/.local/state/proc/ job is ever touched."""
 from __future__ import annotations
 
 import argparse
+import builtins
+import io
 from pathlib import Path
 
 import pytest
@@ -65,6 +67,25 @@ def repository_config_unchanged(git_repo_variables_removed):
     before = config_snapshot(repo)
     yield
     assert_config_unchanged(repo, before)
+
+
+@pytest.fixture(autouse=True)
+def quiet_host_forks(monkeypatch):
+    """Report a host that forks nothing while a session is scanned.
+
+    The empty-session proof refuses to settle when the host-wide fork counter moves during the
+    scan, so on a busy machine a single command would see "unverified" instead of "ended". A test
+    of that refusal reports its own counter over this one."""
+    real_open = builtins.open
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda path, *args, **kwargs: (
+            io.StringIO("processes 1000\n")
+            if path == "/proc/stat"
+            else real_open(path, *args, **kwargs)
+        ),
+    )
 
 
 def ns(**kw) -> argparse.Namespace:

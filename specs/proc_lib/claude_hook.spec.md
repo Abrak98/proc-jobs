@@ -73,6 +73,14 @@ is nothing to unwrap.
   followed by project `settings.json` and `settings.local.json`. Do not combine different
   accounts. Skip commands containing `proc_lib.claude_hook` to prevent recursion and run each
   matching command once across all files. Evaluate conditions before deduplicating.
+- **The home `.claude` marks no project.** Without `$CLAUDE_PROJECT_DIR` the project is the
+  nearest of `cwd` and its parents that holds `.claude/settings.json` or
+  `settings.local.json`. A `.claude` that resolves to `~/.claude` (the home itself, or a link to
+  that folder) is the default account's user configuration, so the walk passes it: taking it
+  would run the default account's hooks under another active account and read a
+  `settings.local.json` that belongs to no checkout below the home. The active account's
+  `settings.json` is read by its own path either way, and `$CLAUDE_PROJECT_DIR` naming the home
+  is obeyed, both project files included.
 - **Handler conditions follow Bash permission rules.** The Claude Code hooks reference
   (https://code.claude.com/docs/en/hooks#bash-if-matching, read 2026-11-07) specifies one
   permission rule per `if`, not a shell predicate. Match `Bash`, `Bash(*)`, exact commands,
@@ -115,6 +123,10 @@ is nothing to unwrap.
   ordinary command is not judged.
 - GIVEN no project directory or no project settings THEN account hooks still run; with no
   matching account or project hooks the call passes.
+- GIVEN no `$CLAUDE_PROJECT_DIR` and a checkout under the home with no settings of its own
+  (reached directly or through a link) THEN the home is not taken as its project: the active
+  account's hooks run, and neither another account's hooks nor `~/.claude/settings.local.json`
+  is read; GIVEN `$CLAUDE_PROJECT_DIR` naming the home THEN both its project files are read.
 - GIVEN account hooks answering deny or ask THEN their decisions and messages pass through.
 - GIVEN hooks that answer with `updatedInput` WHEN the call starts a job THEN no rewrite is
   applied and the notice in `additionalContext` names each such hook (its script path) and the

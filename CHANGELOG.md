@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The repository holds only public text: the transfer to the public repository is done by the
+  maintainer's own tool outside it, so the old transfer scripts and the origin drafts are removed.
+- `scripts/denylist_check.py --tree` scans every tracked file of `HEAD`; with `--mask` a matched
+  word inside a file name is printed as `***`.
+
 ### Fixed
 
+- Without `CLAUDE_PROJECT_DIR`, the Claude Code hook no longer takes the user's home as the
+  project of a checkout that has no settings of its own, so `~/.claude` is not read as project
+  settings: the default account's hooks do not run under another account, and an unreadable
+  `~/.claude/settings.local.json` no longer refuses every command from such a checkout.
 - A guarded job whose launch boot the local system journal proves ended before the current boot,
   with a verified empty session, is settled as `lost` (or `exited` with a valid sidecar code)
   with an `end_reason`, no end time and no cost, by `status`, `wait`, `list` and the minute

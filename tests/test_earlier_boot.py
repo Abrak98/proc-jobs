@@ -44,24 +44,6 @@ def journal(monkeypatch):
     return fake
 
 
-@pytest.fixture(autouse=True)
-def quiet_host_forks(monkeypatch):
-    """Report a host that forks nothing while a session is scanned.
-
-    The empty-session proof refuses to settle when the host-wide fork counter moves during the
-    scan, so on a busy machine a single command would see "unverified" instead of "ended"."""
-    real_open = builtins.open
-    monkeypatch.setattr(
-        builtins,
-        "open",
-        lambda path, *args, **kwargs: (
-            io.StringIO("processes 1000\n")
-            if path == "/proc/stat"
-            else real_open(path, *args, **kwargs)
-        ),
-    )
-
-
 @pytest.fixture
 def signals(monkeypatch):
     sent = []

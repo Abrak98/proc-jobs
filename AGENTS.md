@@ -199,11 +199,13 @@ implies.
 
 ## Public repository
 
-A change reaches the public repository only through `scripts/export_public.sh` and a pull
-request that passes the required checks: [docs/processes/public-release.md](docs/processes/public-release.md). Never
-push the private history or a private branch to the public remote, and nothing goes to the public
-remote (branch, pull request, tag) before the maintainer's yes: the weekly transfer keeps its
-candidate in the private repository until then.
+The private and the public repository hold one tree with two separate histories, so every file in
+this repository is public text, specs and drafts included: a private request, name, path or ticket
+never goes into a file. A change reaches the public repository only through the maintainer's own
+transfer tool, which is not part of this repository:
+[docs/processes/public-release.md](docs/processes/public-release.md). Never push the private
+history or a private branch to the public remote, and nothing goes to the public remote (branch,
+pull request, tag) before the maintainer's yes.
 
 ## Language
 

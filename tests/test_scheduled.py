@@ -84,8 +84,9 @@ def test_exactly_once_under_two_concurrent_passes(clock, tmp_path):
 
 def test_scheduled_entry_survives_a_fresh_process(clock, tmp_path):
     start("persist", "bash", "-c", "echo up", at=iso(T0 + 600))
+    src = str(Path(__file__).resolve().parents[1] / "src")
     code = (
-        "import sys; from proc_lib import commands, core; "
+        f"import sys; sys.path.insert(0, {src!r}); from proc_lib import commands, core; "
         f"core.now = lambda: {T0 + 601}; sys.exit(commands.cmd_launch_due(None))"
     )
     env = os.environ | {"PROC_HOME": str(core.BASE)}

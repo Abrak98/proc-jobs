@@ -103,7 +103,7 @@ def test_cli_exit_codes_and_masking(repo, tmp_path, capsys, monkeypatch):
         dc.main(["--denylist-file", str(deny), "--repo", str(repo), "--mask", "--all-history"]) == 1
     )
     out = capsys.readouterr().out.lower()
-    assert "a.txt:2" in out and "secretword" not in out.replace("secretword.md", "")
+    assert "a.txt:2" in out and "***.md" in out and "secretword" not in out
     clean = ["--denylist-file", str(deny), "--repo", str(repo), "HEAD~2"]
     assert dc.main(clean) == 0
 
@@ -145,3 +145,43 @@ def test_missing_or_empty_denylist_fails_closed(repo, tmp_path, monkeypatch):
     assert dc.main(["--denylist-env", "PROC_TEST_DENYLIST", *base]) == 2
     monkeypatch.setenv("PROC_TEST_DENYLIST", "secretword")
     assert dc.main(["--denylist-env", "PROC_TEST_DENYLIST", *base]) == 1
+
+
+def test_tree_scan_finds_a_word_in_a_file_no_recent_commit_touched(tmp_path, capsys):
+    repo = tmp_path / "planted"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "old.md").write_text("fine\nsecretword here\n")
+    _commit(repo, "old file")
+    for number in range(3):
+        (repo / "new.txt").write_text(f"change {number}\n")
+        _commit(repo, f"later change {number}")
+    deny = tmp_path / "deny.txt"
+    deny.write_text(DENY)
+    base = ["--denylist-file", str(deny), "--repo", str(repo), "--mask"]
+    assert dc.main([*base, "--", "HEAD~2..HEAD"]) == 0
+    assert dc.main([*base, "--tree"]) == 1
+    out = capsys.readouterr().out
+    assert "docs/old.md:2" in out and "secretword" not in out
+    (repo / "docs" / "old.md").write_text("fine\n")
+    _commit(repo, "correct the text")
+    assert dc.main([*base, "--tree"]) == 0
+
+
+def test_tree_scan_finds_a_word_in_a_file_name_and_masks_it(tmp_path, capsys):
+    repo = tmp_path / "named"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "secretword-notes.md").write_text("fine\n")
+    _commit(repo, "a file")
+    deny = tmp_path / "deny.txt"
+    deny.write_text(DENY)
+    assert dc.main(["--denylist-file", str(deny), "--repo", str(repo), "--mask", "--tree"]) == 1
+    out = capsys.readouterr().out
+    assert "file name ***-notes.md" in out and "secretword" not in out
+
+
+def test_tree_scan_without_the_list_fails_closed(repo, tmp_path):
+    absent = str(tmp_path / "absent.txt")
+    assert dc.main(["--denylist-file", absent, "--repo", str(repo), "--tree"]) == 2
