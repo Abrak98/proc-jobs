@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import builtins
 import contextlib
-import io
 import json
 import os
 import subprocess
@@ -295,20 +294,12 @@ def test_list_finalises_a_dead_running_job_and_hides_it(capsys, monkeypatch):
     }
     registry.save_record(meta)
     registry.rc_path("quick").write_text("0\n")
-    read = builtins.open
     scans = []
 
     def scan(sid):
         scans.append(sid)
         return [] if len(scans) == 1 else [(402, 200)]
 
-    monkeypatch.setattr(
-        builtins,
-        "open",
-        lambda path, *args, **kwargs: (
-            io.StringIO("processes 100\n") if path == "/proc/stat" else read(path, *args, **kwargs)
-        ),
-    )
     monkeypatch.setattr(procfs, "read_member", lambda _pid: None)
     monkeypatch.setattr(core, "session_scan", scan)
     assert commands.cmd_list(ns(json=True)) == 0

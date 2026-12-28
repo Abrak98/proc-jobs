@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan git history for words that must never reach a public repository.
+"""Scan git history or the current tree for words that must never reach a public repository.
 
 The deny list is a text file kept OUTSIDE the repository (one entry per line, `#` starts a
 comment, `re:<pattern>` is a regular expression, anything else is a case-insensitive plain
@@ -14,11 +14,16 @@ Exit status: 0 clean, 1 findings, 2 setup error. A missing, unreadable or empty 
 setup error, never a pass: a check that silently has nothing to check must not look green.
 There is no flag that skips a finding; a false match is narrowed in the list itself.
 
+`--tree` scans, in place of commits, every file name and every line of every file in the tree of
+`HEAD`, however long ago the file was last touched.
+
 Usage:
     denylist_check.py (--denylist-file PATH | --denylist-env NAME) [--mask] --all-history
     denylist_check.py (--denylist-file PATH | --denylist-env NAME) [--mask] -- <git rev args>
+    denylist_check.py (--denylist-file PATH | --denylist-env NAME) [--mask] --tree
 
-`--mask` prints only where a finding is, never the matched text (CI logs are public).
+`--mask` prints only where a finding is, never the matched text (CI logs are public); a matched
+word inside a file name is printed as `***`.
 """
 
 from __future__ import annotations
@@ -142,6 +147,27 @@ def scan(repo: Path, revs: list[str], patterns: list[re.Pattern[str]]) -> list[F
     return _scan_metadata(repo, revs, patterns) + _scan_changes(repo, revs, patterns)
 
 
+def scan_tree(repo: Path, patterns: list[re.Pattern[str]]) -> list[Finding]:
+    """Every deny-list finding in the file names and file contents of the tree of `HEAD`."""
+    found: list[Finding] = []
+    for entry in _git(repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD").split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        _mode, kind, sha = meta.split()
+        if kind != "blob":
+            raise RuntimeError(f"{path} is a {kind}, whose content cannot be scanned; refusing")
+        found += _hits(patterns, f"file name {path}", path)
+        for number, line in enumerate(_git(repo, "cat-file", "blob", sha).split("\n"), 1):
+            found += _hits(patterns, f"{path}:{number}", line)
+    return found
+
+
+def _redact(patterns: list[re.Pattern[str]], text: str) -> str:
+    hidden = {i for p in patterns for m in p.finditer(text) for i in range(*m.span())}
+    return re.sub("\x00+", "***", "".join("\x00" if i in hidden else c for i, c in enumerate(text)))
+
+
 def _load_denylist(args: argparse.Namespace) -> list[re.Pattern[str]]:
     if args.denylist_file:
         text = Path(args.denylist_file).read_text(encoding="utf-8")
@@ -161,19 +187,30 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--denylist-env")
     parser.add_argument("--mask", action="store_true", help="never print the matched text")
     parser.add_argument("--repo", default=".")
-    parser.add_argument("--all-history", action="store_true")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--all-history", action="store_true")
+    target.add_argument("--tree", action="store_true", help="scan every tracked file of HEAD")
     parser.add_argument("revs", nargs="*", help="git revision arguments, after `--`")
     args = parser.parse_args(argv)
-    if not args.all_history and not args.revs:
-        parser.error("give --all-history or git revision arguments after `--`")
+    if not (args.all_history or args.tree or args.revs):
+        parser.error("give --tree, --all-history or git revision arguments after `--`")
+    if args.tree and args.revs:
+        parser.error("--tree scans HEAD and takes no git revision arguments")
     try:
         patterns = _load_denylist(args)
-        findings = scan(Path(args.repo), ["--all"] if args.all_history else args.revs, patterns)
+        repo = Path(args.repo)
+        if args.tree:
+            findings = scan_tree(repo, patterns)
+        else:
+            findings = scan(repo, ["--all"] if args.all_history else args.revs, patterns)
     except (OSError, RuntimeError) as e:
         print(f"denylist_check: {e}", file=sys.stderr)
         return 2
     for f in findings:
-        print(f"deny list: {f.where}" + ("" if args.mask else f": {f.word!r}"))
+        if args.mask:
+            print(f"deny list: {_redact(patterns, f.where)}")
+        else:
+            print(f"deny list: {f.where}: {f.word!r}")
     if findings:
         print(f"denylist_check: {len(findings)} finding(s)", file=sys.stderr)
         return 1

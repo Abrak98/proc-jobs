@@ -45,6 +45,7 @@ OPT_OUT_FILE = ".no-claude-hook"
 DEFAULT_HOOK_TIMEOUT = 600
 REGISTERED_TIMEOUT = 700
 MAX_PARALLEL_HOOKS = 4
+PROJECT_SETTINGS = ("settings.json", "settings.local.json")
 
 
 @dataclass(frozen=True)
@@ -212,10 +213,13 @@ def find_project_dir(env: dict[str, str], cwd: str) -> str | None:
         return given
     if not cwd:
         return None
+    home_config = (Path.home() / ".claude").resolve()
     for d in [Path(cwd), *Path(cwd).parents]:
-        if (d / ".claude" / "settings.json").is_file() or (
-            d / ".claude" / "settings.local.json"
-        ).is_file():
+        config = d / ".claude"
+        if (
+            any((config / name).is_file() for name in PROJECT_SETTINGS)
+            and config.resolve() != home_config
+        ):
             return str(d)
     return None
 
@@ -357,10 +361,7 @@ def judge(payload: dict, env: dict[str, str], inner: str | None = None) -> Verdi
     project_dir = find_project_dir(env, str(payload.get("cwd") or ""))
     paths = [settings_path(config_dir) for config_dir in default_config_dirs(env)]
     if project_dir is not None:
-        paths.extend(
-            Path(project_dir) / ".claude" / name
-            for name in ("settings.json", "settings.local.json")
-        )
+        paths.extend(Path(project_dir) / ".claude" / name for name in PROJECT_SETTINGS)
     hooks = matching_hooks(paths, "Bash", inner)
     if not hooks:
         return None

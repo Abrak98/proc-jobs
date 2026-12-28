@@ -215,14 +215,6 @@ def fake_session(monkeypatch):
     def send(fd, sig):
         signals.append((*pidfds[fd], sig))
 
-    read = builtins.open
-    monkeypatch.setattr(
-        builtins,
-        "open",
-        lambda path, *args, **kwargs: (
-            io.StringIO("processes 1000\n") if path == "/proc/stat" else read(path, *args, **kwargs)
-        ),
-    )
     monkeypatch.setattr(procfs, "read_member", members.get)
     monkeypatch.setattr(core, "session_scan", scan)
     monkeypatch.setattr(os, "open", open_guard)
@@ -1113,8 +1105,6 @@ def test_legacy_confirmation_refuses_replacement_at_open(legacy_service, monkeyp
     original_open = builtins.open
 
     def replace_before_open(file, *args, **kwargs):
-        if file == "/proc/stat":
-            return io.StringIO("processes 1000\n")
         if str(file) == str(path):
             if replacement == "stale_receipt":
                 other = path.with_suffix(".stale")
@@ -1174,8 +1164,6 @@ def test_legacy_confirmation_cannot_miss_unreadable_member(
     read, entries = builtins.open, os.listdir
 
     def proc_files(path, *args, **kwargs):
-        if path == "/proc/stat":
-            return io.StringIO("processes 1000\n")
         return read(stat if path == "/proc/42/stat" else path, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "open", proc_files)

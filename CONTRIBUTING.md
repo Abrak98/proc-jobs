@@ -55,4 +55,5 @@ and `scripts/denylist_check.py`, which scans commit messages, author emails, fil
 lines for words the maintainer keeps in an encrypted secret. The workflow fails when the secret is
 unavailable, so a pull request from a fork is merged by the maintainer only. A maintainer can run
 the same scan before pushing with a local deny-list file:
-`python3 scripts/denylist_check.py --denylist-file <file> -- <git revision arguments>`.
+`python3 scripts/denylist_check.py --denylist-file <file> -- <git revision arguments>`, and the
+whole current tree with `--tree` in place of the revision arguments.

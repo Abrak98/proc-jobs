@@ -1,29 +1,10 @@
 # Public release: guards and settings of the public repository
 
-The maintained tree lives in a private repository. The public repository,
-`Abrak98/proc-jobs`, holds the same tree as a separate history that starts from one clean
-commit; the private history is never pushed to it. Every later change travels the path in the processes below.
-
-## Processes
-
-The steps of a change reaching the public repository are written in `docs/processes/`:
-[public-release.md](processes/public-release.md) (the path of a change),
-[weekly-transfer.md](processes/weekly-transfer.md) (the weekly run) and
-[merge-transfer.md](processes/merge-transfer.md) (merging the transfer pull request). Each step is
-a guard that refuses a bad change before it is public.
-
-## What stays private, and where the review happens
-
-The transfer's own tooling (`scripts/public_transfer.py`, `scripts/export_public.sh`, its test)
-and the list that names it, `.transfer-private`, are deleted from the staged tree, and so is
-`specs/drafts/`: the frozen origin drafts quote the private request that began each spec and are
-never edited, so they exist only in the private repository. The rule is that file, and
-nothing else; the audit has no exception list.
-
-The maintainer reviews a transfer as a draft pull request inside the private repository, from
-`transfer-<tree>` into the branch `public-mirror`, which holds exactly the public main tip. The
-public repository receives a branch and a pull request only after his yes
-([weekly-transfer.md](processes/weekly-transfer.md), [merge-transfer.md](processes/merge-transfer.md)).
+The project is maintained in a private repository. The public repository, `Abrak98/proc-jobs`,
+holds the same tree as a separate history that starts from one clean commit; the private history
+is never pushed to it. Every file of the tree is public text. The path of a later change, and the
+command that scans the whole tree against the deny list, are in
+[processes/public-release.md](processes/public-release.md).
 
 ## Where the `public-guard` workflow runs
 

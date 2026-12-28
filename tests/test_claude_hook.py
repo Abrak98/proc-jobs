@@ -442,6 +442,89 @@ def test_project_dir_is_found_from_cwd_when_the_env_lacks_it(tmp_path):
     assert "found" in err.getvalue()
 
 
+def _recording(tmp_path: Path, config: Path, name: str, filename="settings.json") -> None:
+    config.mkdir(parents=True, exist_ok=True)
+    hook = f"cat >/dev/null; echo {name} >> {shlex.quote(str(tmp_path / 'ran'))}"
+    (config / filename).write_text(json.dumps({"hooks": {"PreToolUse": [_group(hook)]}}))
+
+
+def _run_entry(home: Path, cwd: Path, **extra_env: str) -> tuple[int, list[str], str]:
+    """Runs the hook entry as a process with `home` as its home; returns its exit code, the
+    names of the checks that ran and its stderr."""
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "PYTHONPATH": src, **extra_env}
+    result = subprocess.run(
+        [sys.executable, "-m", "proc_lib.claude_hook"],
+        input=_bash_payload("proc start --name p -- ls", cwd=str(cwd)),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    ran = home / "ran"
+    names = sorted(ran.read_text().split()) if ran.exists() else []
+    ran.unlink(missing_ok=True)
+    return result.returncode, names, result.stderr
+
+
+@pytest.fixture
+def home_with_two_accounts(tmp_path):
+    _recording(tmp_path, tmp_path / ".claude", "default-account")
+    (tmp_path / ".claude" / "settings.local.json").write_text("")
+    _recording(tmp_path, tmp_path / "seat", "active-account")
+    return tmp_path
+
+
+@pytest.mark.parametrize("route", ["direct", "linked-checkout", "linked-home-config"])
+def test_the_home_is_not_the_project_of_a_checkout_without_settings(home_with_two_accounts, route):
+    home = home_with_two_accounts
+    checkout = home / "work" / "checkout"
+    (checkout / "src").mkdir(parents=True)
+    cwd = checkout / "src"
+    if route == "linked-checkout":
+        (home / "work" / "link").symlink_to(checkout)
+        cwd = home / "work" / "link" / "src"
+    if route == "linked-home-config":
+        (home / "work" / ".claude").symlink_to(home / ".claude")
+    seat = {"CLAUDE_CONFIG_DIR": str(home / "seat")}
+    assert _run_entry(home, cwd, **seat) == (0, ["active-account"], "")
+
+
+@pytest.mark.parametrize("below", ["work/checkout", "work/checkout/src/deep"])
+def test_a_project_below_the_home_is_still_found(home_with_two_accounts, below):
+    home = home_with_two_accounts
+    config = home / "work" / "checkout" / ".claude"
+    _recording(home, config, "project")
+    _recording(home, config, "local", "settings.local.json")
+    cwd = home / below
+    cwd.mkdir(parents=True, exist_ok=True)
+    seat = {"CLAUDE_CONFIG_DIR": str(home / "seat")}
+    assert _run_entry(home, cwd, **seat) == (0, ["active-account", "local", "project"], "")
+
+
+def test_a_home_named_as_the_project_is_read_and_its_broken_file_refuses(home_with_two_accounts):
+    home = home_with_two_accounts
+    env = {"CLAUDE_CONFIG_DIR": str(home / "seat"), "CLAUDE_PROJECT_DIR": str(home)}
+    code, names, err = _run_entry(home, home, **env)
+    assert (code, names) == (2, [])
+    assert str(home / ".claude" / "settings.local.json") in err
+
+
+@pytest.mark.parametrize(
+    "broken",
+    ["seat/settings.json", "work/.claude/settings.json", "work/.claude/settings.local.json"],
+)
+def test_an_empty_account_or_project_file_refuses(home_with_two_accounts, broken):
+    home = home_with_two_accounts
+    (home / "work" / "checkout").mkdir(parents=True)
+    (home / broken).parent.mkdir(exist_ok=True)
+    (home / broken).write_text("")
+    seat = {"CLAUDE_CONFIG_DIR": str(home / "seat")}
+    code, names, err = _run_entry(home, home / "work" / "checkout", **seat)
+    assert (code, names) == (2, [])
+    assert str(home / broken) in err
+
+
 def test_a_hook_rewrite_is_not_applied_and_says_so(tmp_path):
     rewrite = (
         "cat >/dev/null; printf '%s' "
